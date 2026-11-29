@@ -6416,6 +6416,82 @@ if (msgLower === 'sync status' || msgLower === 'mongo status') {
     return;
 }
     // ============================================================
+// 🔐 SYNC APPROVAL COMMANDS (Admin Only)
+// ============================================================
+
+// List pending syncs
+if (msgLower === 'pending syncs' || msgLower === 'sync pending' || msgLower === 'sync queue') {
+    const items = syncApproval.list();
+    if (items.length === 0) {
+        await sendWhatsAppMessage(from, '✅ *No pending sync requests.*');
+        return;
+    }
+    let reply = `🔔 *Pending Sync Requests (${items.length})*\n━━━━━━━━━━━━━━━━━━━━\n\n`;
+    items.slice(0, 20).forEach(r => {
+        reply += `🆔 *${r.id}*\n`;
+        reply += `   📋 ${r.type}\n`;
+        reply += `   📝 ${r.description}\n`;
+        reply += `   🕐 ${r.requestedAt.toLocaleTimeString('en-IN')}\n\n`;
+    });
+    if (items.length > 20) reply += `...and ${items.length - 20} more\n\n`;
+    reply += `Reply:\n`;
+    reply += `   ✅ "approve <id>"\n`;
+    reply += `   ❌ "reject <id>"\n`;
+    reply += `   ✅ "approve all"`;
+    await sendWhatsAppMessage(from, reply);
+    return;
+}
+
+// Approve one
+const approveSyncMatch = msgLower.match(/^approve\s+(sync-\d+)$/i);
+if (approveSyncMatch) {
+    const id = approveSyncMatch[1].toUpperCase();
+    await sendWhatsAppMessage(from, `⏳ Approving *${id}*...`);
+    const result = await syncApproval.approve(id);
+    await sendWhatsAppMessage(from, result.message);
+    return;
+}
+
+// Reject one
+const rejectSyncMatch = msgLower.match(/^reject\s+(sync-\d+)$/i);
+if (rejectSyncMatch) {
+    const id = rejectSyncMatch[1].toUpperCase();
+    const result = syncApproval.reject(id);
+    await sendWhatsAppMessage(from, result.message);
+    return;
+}
+
+// Approve all
+if (msgLower === 'approve all') {
+    const items = syncApproval.list();
+    if (items.length === 0) {
+        await sendWhatsAppMessage(from, '✅ *No pending syncs.*');
+        return;
+    }
+    await sendWhatsAppMessage(from, `⏳ Approving ${items.length} sync(s)...`);
+    let ok = 0, fail = 0;
+    for (const r of items) {
+        const res = await syncApproval.approve(r.id);
+        if (res.success) ok++; else fail++;
+    }
+    await sendWhatsAppMessage(from,
+        `✅ *Approval Complete*\n\n✅ Approved: ${ok}\n❌ Failed: ${fail}`);
+    return;
+}
+
+// Reject all
+if (msgLower === 'reject all') {
+    const items = syncApproval.list();
+    if (items.length === 0) {
+        await sendWhatsAppMessage(from, '✅ *No pending syncs.*');
+        return;
+    }
+    let n = 0;
+    for (const r of items) { syncApproval.reject(r.id); n++; }
+    await sendWhatsAppMessage(from, `✅ Rejected ${n} sync(s).`);
+    return;
+}
+    // ============================================================
 // 🔄 ADMIN: RESUME FALLBACK SERVER (Render)
 // ============================================================
 if (msgLower === 'resume fallback' || msgLower === 'start fallback') {
