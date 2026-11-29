@@ -9800,60 +9800,45 @@ async function startServer() {
 // ============================================================
 // ⏰ MONGODB SYNC - STARTS 7 MIN AFTER BOOT, SYNCS EVERY 10 MIN
 // ============================================================
+// ============================================================
+// 🔐 MongoDB CONNECT-ONLY (AUTO-SYNC DISABLED)
+// Syncs require admin approval via WhatsApp.
+// ============================================================
 if (process.env.MONGODB_URI) {
-    const MONGO_START_DELAY = 7 * 60 * 1000;      // 7 minutes = 420,000 ms
-    const MONGO_SYNC_INTERVAL = 10 * 60 * 1000;   // 10 minutes = 600,000 ms
-    
-    const startTimeStr = new Date().toLocaleTimeString('en-IN');
-    const mongoStartTimeStr = new Date(Date.now() + MONGO_START_DELAY).toLocaleTimeString('en-IN');
-    
-    console.log('⏰ ====================================');
-    console.log(`⏰ Server boot: ${startTimeStr}`);
-    console.log(`⏰ MongoDB start: ${mongoStartTimeStr} (7 min)`);
-    console.log(`⏰ Sync interval: every 10 minutes`);
-    console.log('⏰ ====================================');
-    
+    const MONGO_START_DELAY = 7 * 60 * 1000;
+
     setTimeout(async () => {
-        console.log('🔄 ====================================');
-        console.log('🔄 7 MINUTES ELAPSED - Starting MongoDB sync');
-        console.log(`🔄 Current time: ${new Date().toLocaleTimeString('en-IN')}`);
-        console.log('🔄 ====================================');
-        
         try {
-            // Connect to MongoDB
             await mongoSync.connectMongo();
-            console.log('✅ MongoDB connected successfully!');
-            
-            // Start auto-sync every 10 minutes
-            mongoSync.startAutoSync(MONGO_SYNC_INTERVAL);
-            console.log('✅ Auto-sync running every 10 minutes');
-            
-            // Run first sync immediately
-            console.log('🔄 Running first sync now...');
-            await mongoSync.manualSync();
-            console.log('✅ First sync complete!');
-            
-            console.log('✅ ====================================');
-            console.log('✅ MongoDB sync fully operational');
-            console.log('✅ ====================================');
-            
+            console.log('✅ MongoDB connected');
+            console.log('🔐 AUTO-SYNC DISABLED — syncs require WhatsApp approval');
+            console.log('💡 Use: "sync now" / "pending syncs" / "approve SYNC-0001"');
         } catch (err) {
-            console.error('❌ MongoDB sync failed:', err.message);
-            console.log('💡 WhatsApp bot continues without MongoDB');
-            
-            // Retry in 10 minutes
-            setTimeout(async () => {
-                try {
-                    await mongoSync.connectMongo();
-                    mongoSync.startAutoSync(MONGO_SYNC_INTERVAL);
-                    console.log('✅ MongoDB sync started (retry)');
-                } catch (retryErr) {
-                    console.error('❌ Retry failed:', retryErr.message);
-                }
-            }, MONGO_SYNC_INTERVAL);
+            console.error('❌ MongoDB connect failed:', err.message);
         }
     }, MONGO_START_DELAY);
-    
+
+    // ── Optional: periodic reminder ────────────────────────
+    // Every 30 min, ask admin if they want to sync.
+    // Nothing runs until admin approves.
+    const SYNC_REMINDER_INTERVAL = 30 * 60 * 1000;
+    setInterval(async () => {
+        try {
+            if (syncApproval.list().length > 0) return; // already waiting
+            const stats = await db.getStats();
+            await syncApproval.request(
+                'MongoDB',
+                'Periodic sync reminder',
+                async () => await mongoSync.manualSync(),
+                {
+                    source: 'reminder',
+                    products: (stats?.total_products || 0).toLocaleString()
+                }
+            );
+        } catch (err) {
+            console.error('Sync reminder error:', err.message);
+        }
+    }, SYNC_REMINDER_INTERVAL);
 } else {
     console.log('⚠️ MONGODB_URI not set, sync disabled');
 }
