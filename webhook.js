@@ -12,6 +12,8 @@ const cors = require('cors');
 const compression = require('compression');
 const { LRUCache } = require('lru-cache');
 
+// 🔐 SYNC APPROVAL — loaded early so setNotifier works
+const syncApproval = require('./modules/sync-approval');
 // ============================================================
 // 📁 ENSURE DIRECTORIES EXIST
 // ============================================================
