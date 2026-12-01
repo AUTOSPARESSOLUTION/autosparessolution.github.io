@@ -2341,7 +2341,7 @@ class AlertSystem {
     }
 }
 
-const alertSystem = new AlertSystem();
+
 
 
 // ============================================================
