@@ -2342,6 +2342,7 @@ class AlertSystem {
 }
 
 const alertSystem = new AlertSystem();
+const syncApproval = require('./modules/sync-approval');
 // 🔐 Connect sync-approval to WhatsApp
 syncApproval.setNotifier(async (message) => {
     const adminPhone = normalizePhone(ADMIN_PHONE);
