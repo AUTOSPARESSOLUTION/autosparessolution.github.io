@@ -176,12 +176,7 @@ const pendingRegistration = new Map();
 // ============================================================
 
 const enhancedSearch = require('./modules/enhanced-search');
-// 🔐 Connect sync-approval to WhatsApp
-syncApproval.setNotifier(async (message) => {
-    const adminPhone = normalizePhone(ADMIN_PHONE);
-    await sendWhatsAppMessage(adminPhone, message);
-});
-console.log('🔐 Sync Approval System ready — auto-sync DISABLED');
+
 // ============================================================
 // 📁 AUTO SPARES JSON IMPORT SYSTEM
 // ============================================================
