@@ -9878,6 +9878,8 @@ async function startServer() {
 // Syncs require admin approval via WhatsApp.
 // ============================================================
 if (process.env.MONGODB_URI) {
+    const MONGO_START_DELAY = 7 * 60 * 1000;
+
     setTimeout(async () => {
         try {
             await mongoSync.connectMongo();
@@ -9887,7 +9889,28 @@ if (process.env.MONGODB_URI) {
         } catch (err) {
             console.error('❌ MongoDB connect failed:', err.message);
         }
-    }, 7 * 60 * 1000);
+    }, MONGO_START_DELAY);
+
+    // ── Optional: periodic reminder every 30 min ────────────
+    // Nothing runs until admin approves.
+    const SYNC_REMINDER_INTERVAL = 30 * 60 * 1000;
+    setInterval(async () => {
+        try {
+            if (syncApproval.list().length > 0) return;
+            const stats = await db.getStats();
+            await syncApproval.request(
+                'MongoDB',
+                'Periodic sync reminder',
+                async () => await mongoSync.manualSync({ adminApproved: true, source: 'approved-via-whatsapp' }),
+                {
+                    source: 'reminder',
+                    products: (stats?.total_products || 0).toLocaleString()
+                }
+            );
+        } catch (err) {
+            console.error('Sync reminder error:', err.message);
+        }
+    }, SYNC_REMINDER_INTERVAL);
 } else {
     console.log('⚠️ MONGODB_URI not set, sync disabled');
 }
