@@ -2342,13 +2342,8 @@ class AlertSystem {
 }
 
 const alertSystem = new AlertSystem();
-const syncApproval = require('./modules/sync-approval');
-// 🔐 Connect sync-approval to WhatsApp
-syncApproval.setNotifier(async (message) => {
-    const adminPhone = normalizePhone(ADMIN_PHONE);
-    await sendWhatsAppMessage(adminPhone, message);
-});
-console.log('🔐 Sync Approval System ready — auto-sync DISABLED');
+
+
 // ============================================================
 // 📤 SEND IMAGE MESSAGE
 // ============================================================
