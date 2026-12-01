@@ -9891,8 +9891,6 @@ if (process.env.MONGODB_URI) {
         }
     }, MONGO_START_DELAY);
 
-    // ── Optional: periodic reminder every 30 min ────────────
-    // Nothing runs until admin approves.
     const SYNC_REMINDER_INTERVAL = 30 * 60 * 1000;
     setInterval(async () => {
         try {
