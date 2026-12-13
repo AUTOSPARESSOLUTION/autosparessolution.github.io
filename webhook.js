@@ -9891,7 +9891,7 @@ if (process.env.MONGODB_URI) {
         }
     }, MONGO_START_DELAY);
 
-    const SYNC_REMINDER_INTERVAL = 30 * 60 * 1000;
+    const SYNC_REMINDER_INTERVAL = 30 * 24 * 60 * 60 * 1000;
     setInterval(async () => {
         try {
             if (syncApproval.list().length > 0) return;
