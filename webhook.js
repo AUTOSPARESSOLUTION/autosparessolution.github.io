@@ -10001,7 +10001,7 @@ if (productCoverage && typeof productCoverage.initialize === 'function') {
             dealerIntelligence.init();
         }
 
-        scheduler.startScheduler();
+      //  scheduler.startScheduler();
         
         console.log('✅ Scheduler started');
 
