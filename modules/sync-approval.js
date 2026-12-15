@@ -1,6 +1,5 @@
 // ============================================================
-// 🔐 SYNC APPROVAL MODULE (SPAM-FREE)
-// No timeout WhatsApp messages. No stacking.
+// 🔐 SYNC APPROVAL MODULE (SPAM-PROOF)
 // ============================================================
 
 const pending = new Map();
@@ -8,11 +7,15 @@ let counter = 0;
 let notifyFn = null;
 let timeoutMs = 15 * 60 * 1000; // 15 min
 
+// 🛡️ HARD COOLDOWN: minimum gap between WhatsApp approval prompts
+const NOTIFY_COOLDOWN_MS = 24 * 60 * 60 * 1000; // 24 hours (change to 30 days if needed)
+let lastNotifyTime = 0;
+
 function setNotifier(fn) { notifyFn = fn; }
 function setTimeoutMs(ms) { timeoutMs = ms; }
 
 async function request(type, description, executeFn, metadata = {}) {
-    // 🛡️ Prevent duplicate/stacked sync requests
+    // 🛡️ Prevent stacking
     if (pending.size > 0) {
         const existingId = Array.from(pending.keys())[0];
         console.log(`⏭️ Sync request already pending (${existingId}) — skipping duplicate`);
@@ -21,10 +24,9 @@ async function request(type, description, executeFn, metadata = {}) {
 
     const id = `SYNC-${String(++counter).padStart(4, '0')}`;
     const requestedAt = new Date();
-
     const req = { id, type, description, executeFn, metadata, requestedAt, status: 'pending', timeoutId: null };
 
-    // 🛡️ Expire silently (NO WhatsApp message sent on timeout)
+    // Silent expiry
     req.timeoutId = setTimeout(() => {
         if (pending.has(id)) {
             pending.delete(id);
@@ -34,6 +36,13 @@ async function request(type, description, executeFn, metadata = {}) {
     }, timeoutMs);
 
     pending.set(id, req);
+
+    // 🛡️ COOLDOWN CHECK: Do not send WhatsApp prompt if recently sent
+    const now = Date.now();
+    if (now - lastNotifyTime < NOTIFY_COOLDOWN_MS) {
+        console.log(`🔕 Sync prompt suppressed by cooldown (next allowed in ${Math.round((NOTIFY_COOLDOWN_MS - (now - lastNotifyTime)) / 60000)} min)`);
+        return id;
+    }
 
     if (notifyFn) {
         try {
@@ -47,6 +56,7 @@ async function request(type, description, executeFn, metadata = {}) {
                 `✅ Reply: *approve ${id}*\n` +
                 `❌ Reply: *reject ${id}*`
             );
+            lastNotifyTime = Date.now();
         } catch (e) {
             console.error('sync-approval notify error:', e.message);
         }
@@ -58,11 +68,9 @@ async function approve(id) {
     const req = pending.get(id);
     if (!req) return { success: false, reason: 'not_found', message: `❌ No pending sync with ID ${id}` };
     if (req.status !== 'pending') return { success: false, reason: 'not_pending', message: `❌ Sync ${id} is ${req.status}` };
-
     clearTimeout(req.timeoutId);
     req.status = 'approved';
     pending.delete(id);
-
     try {
         const result = await req.executeFn();
         return { success: true, message: `✅ Sync ${id} completed successfully`, result };
