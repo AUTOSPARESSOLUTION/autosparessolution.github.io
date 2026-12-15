@@ -1,35 +1,35 @@
 // ============================================================
-// 🔐 SYNC APPROVAL MODULE
-// Every auto-sync must be approved by admin via WhatsApp
+// 🔐 SYNC APPROVAL MODULE (SPAM-FREE)
+// No timeout WhatsApp messages. No stacking.
 // ============================================================
 
 const pending = new Map();
 let counter = 0;
 let notifyFn = null;
-let timeoutMs = 15 * 60 * 1000; // 15 min default
+let timeoutMs = 15 * 60 * 1000; // 15 min
 
 function setNotifier(fn) { notifyFn = fn; }
 function setTimeoutMs(ms) { timeoutMs = ms; }
 
 async function request(type, description, executeFn, metadata = {}) {
+    // 🛡️ Prevent duplicate/stacked sync requests
+    if (pending.size > 0) {
+        const existingId = Array.from(pending.keys())[0];
+        console.log(`⏭️ Sync request already pending (${existingId}) — skipping duplicate`);
+        return existingId;
+    }
+
     const id = `SYNC-${String(++counter).padStart(4, '0')}`;
     const requestedAt = new Date();
 
     const req = { id, type, description, executeFn, metadata, requestedAt, status: 'pending', timeoutId: null };
 
-    req.timeoutId = setTimeout(async () => {
-        if (!pending.has(id)) return;
-        pending.delete(id);
-        req.status = 'expired';
-        if (notifyFn) {
-            try {
-                await notifyFn(
-                    `⏱️ *Sync Request Expired*\n\n` +
-                    `🆔 ${id}\n` +
-                    `📋 ${description}\n\n` +
-                    `No response in ${Math.round(timeoutMs / 60000)} min — sync will NOT run.`
-                );
-            } catch (_) {}
+    // 🛡️ Expire silently (NO WhatsApp message sent on timeout)
+    req.timeoutId = setTimeout(() => {
+        if (pending.has(id)) {
+            pending.delete(id);
+            req.status = 'expired';
+            console.log(`⏱️ Sync request ${id} expired silently (no WhatsApp message sent)`);
         }
     }, timeoutMs);
 
@@ -37,17 +37,13 @@ async function request(type, description, executeFn, metadata = {}) {
 
     if (notifyFn) {
         try {
-            const metaLines = Object.entries(metadata)
-                .map(([k, v]) => `   • ${k}: ${v}`)
-                .join('\n');
             await notifyFn(
                 `🔔 *SYNC APPROVAL REQUIRED*\n` +
                 `━━━━━━━━━━━━━━━━━━━━\n\n` +
                 `🆔 ID: *${id}*\n` +
                 `📋 Type: ${type}\n` +
-                `📝 ${description}\n` +
-                (metaLines ? `\n${metaLines}\n` : '') +
-                `\n⏱️ Expires in ${Math.round(timeoutMs / 60000)} min\n\n` +
+                `📝 ${description}\n\n` +
+                `⏱️ Expires in ${Math.round(timeoutMs / 60000)} min\n\n` +
                 `✅ Reply: *approve ${id}*\n` +
                 `❌ Reply: *reject ${id}*`
             );
