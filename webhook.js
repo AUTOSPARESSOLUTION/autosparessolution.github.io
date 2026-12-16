@@ -2242,7 +2242,45 @@ class AlertSystem {
         message += `📞 Call: ${CONFIG.businessPhone}`;
         
         await this.sendUserAlert(phone, 'orderConfirmation', message, { orderId, items, total });
-        
+                // 🆕 FETCH CUSTOMER NAME
+        const custRecord = await db.db.get(
+            `SELECT name FROM customers WHERE phone LIKE ?`,
+            [`%${normalizePhone(phone)}%`]
+        );
+        const customerName = (custRecord && custRecord.name) ? custRecord.name : 'Guest Customer';
+
+        try {
+            const excelBuffer = await generateExcelSummary(
+                orderId, items, total, customerName, phone,
+                notFoundItems, outOfStockItems, currentPricingRules
+            );
+            if (excelBuffer) {
+                await sendDocumentMessage(
+                    phone,
+                    excelBuffer,
+                    `${orderId}_Summary.xlsx`,
+                    `📊 Order Summary - ${orderId}`
+                );
+            }
+        } catch (excelError) {
+            console.error('❌ Excel generation error:', excelError.message);
+        }
+
+        try {
+            const pdfBuffer = await generatePDFSummary(
+                orderId, items, total, customerName, phone, currentPricingRules
+            );
+            if (pdfBuffer) {
+                await sendDocumentMessage(
+                    phone,
+                    pdfBuffer,
+                    `${orderId}_Summary.pdf`,
+                    `📄 Order Summary - ${orderId}`
+                );
+            }
+        } catch (pdfError) {
+            console.error('❌ PDF generation error:', pdfError.message);
+        }
         try {
             const excelBuffer = await generateExcelSummary(orderId, items, total, phone, notFoundItems, outOfStockItems);
             if (excelBuffer) {
