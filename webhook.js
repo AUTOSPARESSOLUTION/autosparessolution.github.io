@@ -18,7 +18,7 @@ const syncApproval = require('./modules/sync-approval');
 // 📁 ENSURE DIRECTORIES EXIST
 // ============================================================
 
-const dirs = ['db', 'logs', 'uploads', 'temp', 'invoices', 'data', 'backups', 'documents', 'archives'];
+const dirs = ['db', 'logs', 'uploads', 'temp', 'invoices', 'data', 'backups', 'documents', 'archives','downloads'];
 dirs.forEach(dir => {
     const dirPath = path.join(__dirname, dir);
     if (!fs.existsSync(dirPath)) {
