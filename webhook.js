@@ -2945,18 +2945,38 @@ async function generatePDFSummary(orderId, items, total, customerPhone) {
 }
 
 // ============================================================
-// 📤 SEND DOCUMENT MESSAGE
+// 📤 SEND DOCUMENT MESSAGE + SAVE FOR DIRECT DOWNLOAD
 // ============================================================
 
 async function sendDocumentMessage(to, buffer, filename, caption) {
+    const safeName = String(filename || 'document.bin').replace(/[^a-zA-Z0-9._-]/g, '_');
+    let downloadUrl = '';
+
+    // 1️⃣ ALWAYS SAVE THE FILE ON SERVER FIRST
+    try {
+        const downloadsDir = path.join(__dirname, 'downloads');
+        if (!fs.existsSync(downloadsDir)) {
+            fs.mkdirSync(downloadsDir, { recursive: true });
+        }
+        const filePath = path.join(downloadsDir, safeName);
+        fs.writeFileSync(filePath, buffer);
+
+        const baseUrl = (process.env.RENDER_EXTERNAL_URL || 'https://assist-whatsapp-webhook.onrender.com').replace(/\/$/, '');
+        downloadUrl = `${baseUrl}/downloads/${encodeURIComponent(safeName)}`;
+        console.log(`💾 Saved file for direct download: ${downloadUrl}`);
+    } catch (saveErr) {
+        console.error('⚠️ Could not save file to downloads folder:', saveErr.message);
+    }
+
+    // 2️⃣ TRY SENDING VIA WHATSAPP (may fail if Meta blocked)
     try {
         const normalizedPhone = to.replace(/\D/g, '');
         
         const formData = new FormData();
-        const blob = new Blob([buffer], { type: getMimeType(filename) });
-        formData.append('file', blob, filename);
+        const blob = new Blob([buffer], { type: getMimeType(safeName) });
+        formData.append('file', blob, safeName);
         formData.append('messaging_product', 'whatsapp');
-        formData.append('type', getMimeType(filename));
+        formData.append('type', getMimeType(safeName));
         
         const uploadUrl = `https://graph.facebook.com/v23.0/${CONFIG.phoneNumberId}/media`;
         const uploadResponse = await fetch(uploadUrl, {
@@ -2987,27 +3007,31 @@ async function sendDocumentMessage(to, buffer, filename, caption) {
                 type: 'document',
                 document: {
                     id: uploadResult.id,
-                    filename: filename,
+                    filename: safeName,
                     caption: caption || 'Order Summary'
                 }
             })
         });
         
         const result = await response.json();
-        console.log(`📤 Document sent to ${normalizedPhone}: ${filename}`);
+        console.log(`📤 Document sent to ${normalizedPhone}: ${safeName}`);
         return result;
         
     } catch (error) {
         console.error('❌ Document send error:', error.message);
-        try {
-            await sendWhatsAppMessage(to, 
-                `⚠️ *Could not send document directly.*\n\n` +
-                `📊 ${filename}\n` +
-                `💡 Please download from: https://assist-whatsapp-webhook.onrender.com/download/${filename}\n\n` +
-                `📞 Call: ${CONFIG.businessPhone}`
-            );
-        } catch (fallbackError) {
-            console.error('❌ Fallback message failed:', fallbackError.message);
+
+        // 3️⃣ FALLBACK: Send WhatsApp text with direct download link
+        if (downloadUrl) {
+            try {
+                await sendWhatsAppMessage(to, 
+                    `⚠️ *Could not send document directly.*\n\n` +
+                    `📊 ${safeName}\n` +
+                    `💡 *Download here:*\n${downloadUrl}\n\n` +
+                    `📞 Call: ${CONFIG.businessPhone}`
+                );
+            } catch (fallbackError) {
+                console.error('❌ Fallback link message also failed:', fallbackError.message);
+            }
         }
         return null;
     }
@@ -3020,7 +3044,6 @@ function getMimeType(filename) {
     if (filename.endsWith('.csv')) return 'text/csv';
     return 'application/octet-stream';
 }
-
 // ============================================================
 // 📦 DATABASE READY FLAG
 // ============================================================
