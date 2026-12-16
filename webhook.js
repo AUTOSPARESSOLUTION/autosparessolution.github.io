@@ -3887,7 +3887,66 @@ async function createIndexes() {
         console.error('❌ Index creation error:', error.message);
     }
 }
+// ============================================================
+// 📥 DIRECT FILE DOWNLOAD (BYPASSES META BLOCK)
+// ============================================================
+const DOWNLOADS_DIR = path.join(__dirname, 'downloads');
+if (!fs.existsSync(DOWNLOADS_DIR)) fs.mkdirSync(DOWNLOADS_DIR, { recursive: true });
 
+// Serve files directly: /downloads/ORD-123456_Summary.pdf
+app.use('/downloads', express.static(DOWNLOADS_DIR));
+
+// Admin webpage listing all generated Excel/PDFs
+app.get('/downloads-list', (req, res) => {
+    try {
+        const files = fs.readdirSync(DOWNLOADS_DIR)
+            .filter(f => /\.(xlsx|pdf|csv)$/i.test(f))
+            .map(f => {
+                const stats = fs.statSync(path.join(DOWNLOADS_DIR, f));
+                return { name: f, time: stats.mtime, size: stats.size };
+            })
+            .sort((a, b) => b.time - a.time);
+
+        const rows = files.map(f => `
+            <tr>
+                <td><a href="/downloads/${encodeURIComponent(f.name)}" target="_blank">${f.name}</a></td>
+                <td>${(f.size / 1024).toFixed(1)} KB</td>
+                <td>${new Date(f.time).toLocaleString('en-IN')}</td>
+            </tr>
+        `).join('');
+
+        res.send(`
+            <html>
+            <head><title>Order Downloads</title></head>
+            <body style="font-family:Arial;padding:20px;">
+                <h2>📥 Generated Excel & PDF Files (${files.length})</h2>
+                <p>Direct downloads from Render server — no WhatsApp needed.</p>
+                <table border="1" cellpadding="8" cellspacing="0" style="border-collapse:collapse;width:100%;">
+                    <tr style="background:#0072B0;color:#fff;">
+                        <th>File</th><th>Size</th><th>Generated</th>
+                    </tr>
+                    ${rows || '<tr><td colspan="3">No files yet</td></tr>'}
+                </table>
+            </body>
+            </html>
+        `);
+    } catch (err) {
+        res.status(500).send('Error reading downloads: ' + err.message);
+    }
+});
+
+// API JSON list if needed
+app.get('/api/downloads', (req, res) => {
+    try {
+        const files = fs.readdirSync(DOWNLOADS_DIR).map(f => ({
+            name: f,
+            url: `/downloads/${encodeURIComponent(f)}`
+        }));
+        res.json({ success: true, count: files.length, files });
+    } catch (err) {
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
 // ============================================================
 // 🏥 HEALTH CHECK
 // ============================================================
