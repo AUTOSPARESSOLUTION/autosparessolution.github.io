@@ -1920,6 +1920,35 @@ function isAdmin(phone) {
     const normalizedAdmin = normalizePhone(ADMIN_PHONE);
     return normalizedFrom === normalizedAdmin;
 }
+// ============================================================
+// 🔒 REACTIVE-ONLY MODE
+// No proactive/auto outbound messages. Only reply when inbound
+// message exists (customer/admin) or explicit admin trigger.
+// ============================================================
+const inboundLastSeen = new Map();
+const INBOUND_WINDOW_MS = 24 * 60 * 60 * 1000; // WhatsApp 24h rule
+
+function markInbound(phone) {
+    const n = normalizePhone(phone);
+    if (n) inboundLastSeen.set(n, Date.now());
+}
+
+function hasInboundWindow(phone) {
+    const n = normalizePhone(phone);
+    const t = inboundLastSeen.get(n);
+    return !!t && (Date.now() - t <= INBOUND_WINDOW_MS);
+}
+
+function canSendOutbound(to, options = {}) {
+    // Admin explicitly commanded / system is replying in an active flow
+    if (options.adminTriggered === true) return true;
+
+    // Reply only if this number messaged us within 24h
+    if (hasInboundWindow(to)) return true;
+
+    console.log(`⛔ Auto/outbound blocked to ${normalizePhone(to)} — no inbound message`);
+    return false;
+}
 function classifyAdminDocument(filename, caption, mimeType) {
     const isExcel = /\.(xlsx|xls|csv)$/i.test(String(filename || '')) ||
                     /spreadsheet|excel|csv/i.test(String(mimeType || ''));
@@ -4477,7 +4506,7 @@ app.post('/webhook', async (req, res) => {
         const from = message.from;
         const type = message.type || 'text';
         const messageId = message.id;
-        
+                markInbound(from);
         if (isMessageProcessed(messageId)) {
             return res.sendStatus(200);
         }
@@ -4663,7 +4692,11 @@ async function processMessage(message, from, type) {
 // 📤 SEND WHATSAPP MESSAGE
 // ============================================================
 
-async function sendWhatsAppMessage(to, message) {
+async function sendWhatsAppMessage(to, message, options = {}) {
+    if (!canSendOutbound(to, options)) {
+        return null;
+    }
+
     const maxRetries = 3;
     let retries = 0;
     
@@ -4681,7 +4714,7 @@ if (imageMatch) {
     const imageUrl = imageMatch[1];
     const textWithoutImage = message.replace(/📸 \*Product Image:\*\nhttps?:\/\/[^\s]+\.(png|jpg|jpeg|gif|webp)\n\n/, '');
     console.log(`📸 Sending as image instead of text`);
-    return await sendImageMessage(normalizedPhone, imageUrl, textWithoutImage);
+    return await sendImageMessage(normalizedPhone, imageUrl, textWithoutImage,options);
 }
             
             const controller = new AbortController();
