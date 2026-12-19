@@ -14,6 +14,12 @@ const { LRUCache } = require('lru-cache');
 
 // 🔐 SYNC APPROVAL — loaded early so setNotifier works
 const syncApproval = require('./modules/sync-approval');
+const {
+    processDistributorFile,
+    getDistributorsForPart,
+    resolvePartStockAndSource,
+    ensureDistributorTable
+} = require('./modules/distributor-stock');
 // ============================================================
 // 📁 ENSURE DIRECTORIES EXIST
 // ============================================================
@@ -1869,7 +1875,17 @@ const CONFIG = {
 };
 
 const ADMIN_PHONE = process.env.ADMIN_PHONE || "9830300193";
+let currentPricingRules = {
+    localDiscount: null,
+    outstationDiscount: null,
+    advanceRequired: 0,
+    finalPayable: 0
+};
 
+const pendingAdminActions = new Map();
+let adminActiveAction = null;
+let adminOrderQueue = [];
+let autoApprovePricing = null;
 console.log('====================================');
 console.log('🚀 ASSIST WhatsApp Webhook v3.1 - COMPLETE INTEGRATED');
 console.log(`📞 Business Phone: ${CONFIG.businessPhone}`);
@@ -1904,7 +1920,28 @@ function isAdmin(phone) {
     const normalizedAdmin = normalizePhone(ADMIN_PHONE);
     return normalizedFrom === normalizedAdmin;
 }
+function classifyAdminDocument(filename, caption, mimeType) {
+    const isExcel = /\.(xlsx|xls|csv)$/i.test(String(filename || '')) ||
+                    /spreadsheet|excel|csv/i.test(String(mimeType || ''));
+    if (!isExcel) return 'OTHER';
 
+    const fname = String(filename || '').toLowerCase();
+    const cap = String(caption || '').toLowerCase();
+
+    if (/\b(customer|order|punch|bulk)\b/.test(cap) && !/\b(distributor|stock)\b/.test(cap)) return 'CUSTOMER_ORDER';
+    if (/\b(distributor|stock|outstation)\b/.test(cap) || /\blocal\b/.test(cap)) return 'DISTRIBUTOR_STOCK';
+
+    if (/\b(order|customer|punch|bulk)\b/.test(fname) && !/\b(distributor|stock)\b/.test(fname)) return 'CUSTOMER_ORDER';
+
+    if (/(distributor|stock)/i.test(fname) ||
+        /(outstation|outside)/i.test(fname) ||
+        /\bout\b/i.test(fname) ||
+        /\blocal\b/i.test(fname)) {
+        return 'DISTRIBUTOR_STOCK';
+    }
+
+    return 'CUSTOMER_ORDER';
+}
 // ============================================================
 // 🛡️ MIDDLEWARE
 // ============================================================
@@ -2243,62 +2280,38 @@ class AlertSystem {
         
         await this.sendUserAlert(phone, 'orderConfirmation', message, { orderId, items, total });
                 // 🆕 FETCH CUSTOMER NAME
-        const custRecord = await db.db.get(
+              const custRecord = await db.db.get(
             `SELECT name FROM customers WHERE phone LIKE ?`,
             [`%${normalizePhone(phone)}%`]
         );
         const customerName = (custRecord && custRecord.name) ? custRecord.name : 'Guest Customer';
 
-        try {
-            const excelBuffer = await generateExcelSummary(
-                orderId, items, total, customerName, phone,
-                notFoundItems, outOfStockItems, currentPricingRules
-            );
-            if (excelBuffer) {
-                await sendDocumentMessage(
-                    phone,
-                    excelBuffer,
-                    `${orderId}_Summary.xlsx`,
-                    `📊 Order Summary - ${orderId}`
+        if (
+            currentPricingRules &&
+            currentPricingRules.localDiscount !== null &&
+            currentPricingRules.outstationDiscount !== null
+        ) {
+            try {
+                const excelBuffer = await generateExcelSummary(
+                    orderId, items, total, customerName, phone,
+                    notFoundItems, outOfStockItems, currentPricingRules
                 );
-            }
-        } catch (excelError) {
-            console.error('❌ Excel generation error:', excelError.message);
-        }
+                if (excelBuffer) {
+                    await sendDocumentMessage(phone, excelBuffer, `${orderId}_Summary.xlsx`, `📊 Order Summary - ${orderId}`);
+                    await sendDocumentMessage(ADMIN_PHONE, excelBuffer, `${orderId}_Admin.xlsx`, `👑 Admin Copy`);
+                }
+            } catch (e) { console.error(e.message); }
 
-        try {
-            const pdfBuffer = await generatePDFSummary(
-                orderId, items, total, customerName, phone, currentPricingRules
-            );
-            if (pdfBuffer) {
-                await sendDocumentMessage(
-                    phone,
-                    pdfBuffer,
-                    `${orderId}_Summary.pdf`,
-                    `📄 Order Summary - ${orderId}`
+            try {
+                const pdfBuffer = await generatePDFSummary(
+                    orderId, items, total, customerName, phone,
+                    notFoundItems, outOfStockItems, currentPricingRules
                 );
-            }
-        } catch (pdfError) {
-            console.error('❌ PDF generation error:', pdfError.message);
-        }
-        try {
-            const excelBuffer = await generateExcelSummary(orderId, items, total, phone, notFoundItems, outOfStockItems);
-            if (excelBuffer) {
-                await sendDocumentMessage(phone, excelBuffer, `${orderId}_Summary.xlsx`, 
-                    `📊 Order Summary - ${orderId}`);
-            }
-        } catch (excelError) {
-            console.error('❌ Excel generation error:', excelError.message);
-        }
-        
-        try {
-            const pdfBuffer = await generatePDFSummary(orderId, items, total, phone);
-            if (pdfBuffer) {
-                await sendDocumentMessage(phone, pdfBuffer, `${orderId}_Summary.pdf`,
-                    `📄 Order Summary - ${orderId}`);
-            }
-        } catch (pdfError) {
-            console.error('❌ PDF generation error:', pdfError.message);
+                if (pdfBuffer) {
+                    await sendDocumentMessage(phone, pdfBuffer, `${orderId}_Summary.pdf`, `📄 Order Summary - ${orderId}`);
+                    await sendDocumentMessage(ADMIN_PHONE, pdfBuffer, `${orderId}_Admin.pdf`, `👑 Admin Copy`);
+                }
+            } catch (e) { console.error(e.message); }
         }
         
         return true;
@@ -2639,144 +2652,151 @@ async function fetchImageBuffer(url) {
 
 function getProductMrpAndBilling(part) {
     return new Promise((resolve) => {
-        if (!db || !db.db) return resolve({ mrp: 0, billing_price: 0 });
+        if (!db || !db.db) return resolve({ mrp: 0, billing_price: 0, stock: 0, description: '' });
         db.db.get(
-            `SELECT mrp, billing_price FROM products WHERE UPPER(part) = UPPER(?) LIMIT 1`,
+            `SELECT part, description, mrp, billing_price, stock
+             FROM products WHERE UPPER(TRIM(part)) = UPPER(TRIM(?)) LIMIT 1`,
             [String(part || '').trim()],
-            (err, row) => resolve(row || { mrp: 0, billing_price: 0 })
+            (err, row) => resolve(row || { mrp: 0, billing_price: 0, stock: 0, description: '' })
         );
     });
 }
 
-function getDistributorLocation(part) {
-    return new Promise((resolve) => {
-        if (!db || !db.db) return resolve(null);
-        db.db.all(
-            `SELECT location FROM distributor_stock WHERE UPPER(part) = UPPER(?) AND quantity > 0`,
-            [String(part || '').trim()],
-            (err, rows) => {
-                if (err || !rows || rows.length === 0) return resolve(null);
-                const out = rows.find(r => String(r.location).toUpperCase().includes('OUT'));
-                resolve(out ? 'OUTSTATION' : String(rows[0].location).toUpperCase());
-            }
-        );
-    });
-}
+async function resolveInvoiceItem(item, notFoundItems = [], outOfStockItems = []) {
+    const part = String(item.part || '').trim();
+    const dbProd = await getProductMrpAndBilling(part);
+    const actualMrp = Number(dbProd.mrp ?? item.mrp ?? 0);
+    const desc = item.description || dbProd.description || 'N/A';
 
-// ============================================================
-// 📊 EXCEL GENERATOR (WITH MRP, DISCOUNT PRICING & LOGO)
-// ============================================================
+    const stockInfo = await resolvePartStockAndSource(part, item.source, item.stock ?? dbProd.stock);
+    const source = stockInfo.source;
+
+    const norm = part.toUpperCase().replace(/\s+/g, '');
+    const isOut =
+        stockInfo.isOutOfStock ||
+        (outOfStockItems || []).some(p => String(p).trim().toUpperCase().replace(/\s+/g, '') === norm) ||
+        (Number(item.stock) === 0 && !stockInfo.existsInDistributor);
+
+    const isNotFound =
+        (notFoundItems || []).some(p => String(p).trim().toUpperCase().replace(/\s+/g, '') === norm) ||
+        (!dbProd.part && !stockInfo.existsInDistributor);
+
+    let status = 'In Stock';
+    let statusColor = 'FF00B050';
+
+    if (isOut) {
+        status = 'Out of Stock';
+        statusColor = 'FFFF0000';
+    } else if (isNotFound) {
+        status = 'Not Found';
+        statusColor = 'FFFFA500';
+    } else if (item.requestedPart && item.requestedPart.toUpperCase().replace(/\s+/g, '') !== norm) {
+        status = 'Matched';
+        statusColor = 'FF0072B0';
+    }
+
+    return { part, description: desc, qty: Number(item.qty || 0), mrp: actualMrp, source, status, statusColor };
+}
 
 async function generateExcelSummary(orderId, items, total, arg4, arg5, arg6, arg7, arg8) {
     try {
-        if (!ExcelJS) {
-            console.error('❌ ExcelJS not available');
-            return null;
-        }
+        if (!ExcelJS) return null;
 
-        // Support both old and new function signatures
+        // Flexible args
         let customerName = 'Guest Customer';
-        let customerPhone = arg4;
-        let notFoundItems = arg5 || [];
-        let outOfStockItems = arg6 || [];
-        let pricing = arg7 || {};
+        let customerPhone = '';
+        let notFoundItems = [];
+        let outOfStockItems = [];
+        let pricing = {};
 
-        if (typeof arg5 === 'string') {
+        if (typeof arg5 === 'string' && Array.isArray(arg6)) {
             customerName = arg4 || 'Guest Customer';
             customerPhone = arg5;
             notFoundItems = arg6 || [];
-            outOfStockItems = arg7 || [];
-            pricing = arg8 || {};
+            outOfStockItems = Array.isArray(arg7) ? arg7 : [];
+            pricing = (arg8 && typeof arg8 === 'object') ? arg8 : {};
+        } else if (typeof arg5 === 'string' && typeof arg6 === 'object' && arg6 !== null) {
+            customerName = arg4 || 'Guest Customer';
+            customerPhone = arg5;
+            pricing = arg6;
+        } else {
+            customerPhone = typeof arg4 === 'string' ? arg4 : '';
+            notFoundItems = Array.isArray(arg5) ? arg5 : [];
+            outOfStockItems = Array.isArray(arg6) ? arg6 : [];
+            pricing = (arg7 && typeof arg7 === 'object') ? arg7 : {};
         }
 
-        const localDisc = Math.abs(parseFloat(pricing.localDiscount ?? 19.5));
-        const outDisc = Math.abs(parseFloat(pricing.outstationDiscount ?? 5));
-        const advReq = parseFloat(pricing.advanceRequired ?? 0);
-        const finalPayable = parseFloat(pricing.finalPayable ?? 0);
+        // NO PREDECIDED FALLBACK
+        const localDisc = Number(pricing.localDiscount);
+        const outDisc = Number(pricing.outstationDiscount);
+        if (!Number.isFinite(localDisc) || !Number.isFinite(outDisc)) {
+            console.error('❌ Excel: dynamic discount missing');
+            return null;
+        }
+
+        const advReq = Number.isFinite(Number(pricing.advanceRequired)) ? Number(pricing.advanceRequired) : 0;
+        const finalPayable = Number.isFinite(Number(pricing.finalPayable)) ? Number(pricing.finalPayable) : 0;
 
         const workbook = new ExcelJS.Workbook();
         workbook.creator = COMPANY_NAME;
-        workbook.created = new Date();
         const sheet = workbook.addWorksheet('Order Summary');
 
-        // Column widths for 9 columns: #, Part, Desc, Qty, MRP, Price, Total, Status, Source
         [6, 20, 35, 8, 12, 13, 15, 14, 14].forEach((w, i) => sheet.getColumn(i + 1).width = w);
 
-        // 1. Company Logo
         const logoBuf = await fetchImageBuffer(LOGO_URL);
         if (logoBuf) {
-            const imageId = workbook.addImage({ buffer: logoBuf, extension: 'jpeg' });
-            sheet.addImage(imageId, { tl: { col: 0, row: 0 }, ext: { width: 110, height: 60 } });
+            sheet.addImage(
+                workbook.addImage({ buffer: logoBuf, extension: 'jpeg' }),
+                { tl: { col: 0, row: 0 }, ext: { width: 110, height: 60 } }
+            );
         }
 
-        // 2. Company Header
         sheet.mergeCells('C1:I1');
         sheet.getCell('C1').value = COMPANY_NAME;
         sheet.getCell('C1').font = { bold: true, size: 18, color: { argb: 'FF0072B0' } };
-        sheet.getCell('C1').alignment = { horizontal: 'center', vertical: 'middle' };
+        sheet.getCell('C1').alignment = { horizontal: 'center' };
 
         sheet.mergeCells('C2:I2');
         sheet.getCell('C2').value = COMPANY_ADDRESS;
-        sheet.getCell('C2').font = { size: 10 };
         sheet.getCell('C2').alignment = { horizontal: 'center' };
 
         sheet.mergeCells('C3:I3');
         sheet.getCell('C3').value = `GSTIN: ${COMPANY_GSTIN} | Ph: ${COMPANY_PHONE} | Web: ${COMPANY_WEBSITE} | ${COMPANY_EMAIL}`;
-        sheet.getCell('C3').font = { size: 9, color: { argb: 'FF555555' } };
         sheet.getCell('C3').alignment = { horizontal: 'center' };
 
-        sheet.getRow(1).height = 28;
-        sheet.getRow(2).height = 18;
-        sheet.getRow(3).height = 18;
-
-        // 3. Order Info
         sheet.mergeCells('A5:I5');
-        sheet.getCell('A5').value = `Order ID: ${orderId || 'N/A'} | Date: ${new Date().toLocaleDateString('en-GB')}`;
-        sheet.getCell('A5').font = { bold: true, size: 11 };
+        sheet.getCell('A5').value = `Order ID: ${orderId} | Date: ${new Date().toLocaleDateString('en-GB')}`;
+        sheet.getCell('A5').font = { bold: true };
 
         sheet.mergeCells('A6:I6');
-        sheet.getCell('A6').value = `Customer: ${customerName} (${customerPhone || 'N/A'})`;
-        sheet.getCell('A6').font = { bold: true, size: 11 };
+        sheet.getCell('A6').value = `Customer: ${customerName} (${customerPhone})`;
+        sheet.getCell('A6').font = { bold: true };
 
-        // 4. Table Header (MRP BEFORE Price)
-        const headers = ['#', 'Part Number', 'Description', 'Qty', 'MRP (₹)', 'Price (₹)', 'Total (₹)', 'Status', 'Source'];
-        const headerRow = sheet.addRow(headers);
-        headerRow.height = 26;
-        headerRow.eachCell((cell) => {
-            cell.font = { bold: true, size: 11, color: { argb: 'FFFFFFFF' } };
+        const headerRow = sheet.addRow(['#', 'Part Number', 'Description', 'Qty', 'MRP (₹)', 'Price (₹)', 'Total (₹)', 'Status', 'Source']);
+        headerRow.eachCell(cell => {
+            cell.font = { bold: true, color: { argb: 'FFFFFFFF' } };
             cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0072B0' } };
             cell.alignment = { horizontal: 'center', vertical: 'middle' };
-            cell.border = { top: { style: 'thin' }, left: { style: 'thin' }, bottom: { style: 'thin' }, right: { style: 'thin' } };
         });
 
         let rowIndex = 0;
         let totalMrp = 0, localMrp = 0, localPrice = 0, outMrp = 0, outPrice = 0, grandTotal = 0;
+        const computedOut = [];
+        const computedNotFound = [];
 
         for (const item of items) {
-            const part = String(item.part || '').trim();
-            const dbProd = await getProductMrpAndBilling(part);
-            const actualMrp = Number(dbProd.mrp ?? item.mrp ?? 0);
-            const actualBilling = Number(dbProd.billing_price ?? item.billing_price ?? 0);
-
-            // Determine Source
-            let source = String(item.source || '').toUpperCase();
-            if (!source || source === 'LOCAL') {
-                const distLoc = await getDistributorLocation(part);
-                if (distLoc) source = distLoc;
-                else source = 'LOCAL';
-            }
-
-            const qty = Number(item.qty || 0);
+            const r = await resolveInvoiceItem(item, notFoundItems, outOfStockItems);
+            const actualMrp = r.mrp;
+            const qty = r.qty;
             const itemMrpTotal = actualMrp * qty;
 
-            // Price calculation by Admin choice (MRP minus discount %)
             let unitPrice = 0;
-            if (source === 'OUTSTATION' || source === 'OUT') {
-                unitPrice = actualMrp > 0 ? actualMrp * (1 - outDisc / 100) : Number(item.price || 0);
+            if (r.source === 'OUTSTATION' || r.source === 'OUT') {
+                unitPrice = actualMrp * (1 - outDisc / 100);
                 outMrp += itemMrpTotal;
                 outPrice += unitPrice * qty;
             } else {
-                unitPrice = actualMrp > 0 ? actualMrp * (1 - localDisc / 100) : Number(item.price || 0);
+                unitPrice = actualMrp * (1 - localDisc / 100);
                 localMrp += itemMrpTotal;
                 localPrice += unitPrice * qty;
             }
@@ -2785,34 +2805,22 @@ async function generateExcelSummary(orderId, items, total, arg4, arg5, arg6, arg
             totalMrp += itemMrpTotal;
             grandTotal += itemTotal;
 
-            let status = 'In Stock';
-            let statusColor = 'FF00B050';
-            if (outOfStockItems.includes(part)) { status = 'Out of Stock'; statusColor = 'FFFF0000'; }
-            else if (notFoundItems.includes(part)) { status = 'Not Found'; statusColor = 'FFFFA500'; }
-            else if (item.requestedPart && item.requestedPart !== part) { status = 'Matched'; statusColor = 'FF0072B0'; }
+            if (r.status === 'Out of Stock') computedOut.push(r.part);
+            if (r.status === 'Not Found') computedNotFound.push(r.part);
 
             const row = sheet.addRow([
-                ++rowIndex,
-                part || 'N/A',
-                item.description || 'N/A',
-                qty,
-                actualMrp.toFixed(2),
-                unitPrice.toFixed(2),
-                itemTotal.toFixed(2),
-                status,
-                source
+                ++rowIndex, r.part, r.description, qty,
+                actualMrp.toFixed(2), unitPrice.toFixed(2), itemTotal.toFixed(2),
+                r.status, r.source
             ]);
 
-            row.height = 24;
-            row.eachCell((cell, colNumber) => {
-                cell.alignment = { horizontal: colNumber === 3 ? 'left' : 'center', vertical: 'middle' };
+            row.eachCell((cell, col) => {
                 cell.border = { top: { style: 'thin' }, left: { style: 'thin' }, bottom: { style: 'thin' }, right: { style: 'thin' } };
-                if ([5, 6, 7].includes(colNumber)) cell.numFmt = '#,##0.00';
-                if (colNumber === 8) cell.font = { bold: true, color: { argb: statusColor } };
+                if ([5, 6, 7].includes(col)) cell.numFmt = '#,##0.00';
+                if (col === 8) cell.font = { bold: true, color: { argb: r.statusColor } };
             });
         }
 
-        // 5. Footer Summary (aligned like your reference image)
         sheet.addRow([]);
         const f1 = sheet.addRow(['', '', 'TOTAL MRP', '', totalMrp.toFixed(2), 'GRAND TOTAL:', grandTotal.toFixed(2), 'ADV REQ', advReq]);
         const f2 = sheet.addRow(['', '', 'LOCAL', '', localMrp.toFixed(2), `${localDisc}%`, localPrice.toFixed(2), '', '']);
@@ -2820,126 +2828,108 @@ async function generateExcelSummary(orderId, items, total, arg4, arg5, arg6, arg
         const f4 = sheet.addRow(['', '', '', '', '', '', finalPayable.toFixed(2), '', '']);
 
         [f1, f2, f3, f4].forEach(r => {
-            r.height = 22;
             r.eachCell((cell, col) => {
-                if (col >= 3 && col <= 9) {
-                    cell.border = { top: { style: 'thin' }, left: { style: 'thin' }, bottom: { style: 'thin' }, right: { style: 'thin' } };
-                }
+                if (col >= 3 && col <= 9) cell.border = { top: { style: 'thin' }, left: { style: 'thin' }, bottom: { style: 'thin' }, right: { style: 'thin' } };
                 if ([3, 5, 6, 7, 8].includes(col)) cell.alignment = { horizontal: 'right', vertical: 'middle' };
-                if (col === 7) cell.font = { bold: true, color: { argb: 'FF0072B0' } };
-                if (col === 8) cell.font = { bold: true, color: { argb: 'FF0072B0' } };
+                if (col === 7 || col === 8) cell.font = { bold: true, color: { argb: 'FF0072B0' } };
             });
         });
 
-        // 6. Out-of-stock / Not-found warnings
-        if (outOfStockItems && outOfStockItems.length > 0) {
-            sheet.addRow([]);
-            const wRow = sheet.addRow(['⚠️ OUT OF STOCK ITEMS:', outOfStockItems.join(', ')]);
+        if (computedOut.length > 0) {
+            const wRow = sheet.addRow(['⚠️ OUT OF STOCK:', computedOut.join(', ')]);
             sheet.mergeCells(`A${wRow.number}:I${wRow.number}`);
-            wRow.getCell(1).font = { bold: true, color: { argb: 'FFFF0000' } };
         }
-        if (notFoundItems && notFoundItems.length > 0) {
-            sheet.addRow([]);
-            const nRow = sheet.addRow(['⚠️ NOT FOUND ITEMS:', notFoundItems.join(', ')]);
+        if (computedNotFound.length > 0) {
+            const nRow = sheet.addRow(['⚠️ NOT FOUND:', computedNotFound.join(', ')]);
             sheet.mergeCells(`A${nRow.number}:I${nRow.number}`);
-            nRow.getCell(1).font = { bold: true, color: { argb: 'FFFFA500' } };
         }
 
-        // 7. QR Code for Payment
         const qrBuf = await fetchImageBuffer(QR_URL);
         if (qrBuf) {
             const qrRow = f4.number + 2;
-            const qrId = workbook.addImage({ buffer: qrBuf, extension: 'jpeg' });
-            sheet.addImage(qrId, { tl: { col: 6, row: qrRow }, ext: { width: 110, height: 110 } });
+            sheet.addImage(
+                workbook.addImage({ buffer: qrBuf, extension: 'jpeg' }),
+                { tl: { col: 6, row: qrRow }, ext: { width: 110, height: 110 } }
+            );
             sheet.mergeCells(`A${qrRow + 4}:F${qrRow + 6}`);
-            const payText = sheet.getCell(`A${qrRow + 4}`);
-            payText.value = `Scan QR to Pay\nPlease share payment screenshot.\nCall: ${COMPANY_PHONE} | ${COMPANY_WEBSITE}`;
-            payText.font = { bold: true, size: 10, color: { argb: 'FF0072B0' } };
-            payText.alignment = { horizontal: 'right', vertical: 'middle' };
+            sheet.getCell(`A${qrRow + 4}`).value =
+                `Scan QR to Pay\nPlease share payment screenshot.\nCall: ${COMPANY_PHONE} | ${COMPANY_WEBSITE}`;
         }
 
         return await workbook.xlsx.writeBuffer();
-
-    } catch (error) {
-        console.error('❌ Excel generation error:', error.message);
+    } catch (err) {
+        console.error('❌ Excel generation error:', err.message);
         return null;
     }
 }
 
-// ============================================================
-// 📄 PDF GENERATOR (WITH MRP, DISCOUNT PRICING & LOGO)
-// ============================================================
-
-async function generatePDFSummary(orderId, items, total, arg4, arg5, arg6) {
+async function generatePDFSummary(orderId, items, total, arg4, arg5, arg6, arg7, arg8) {
     try {
-        if (!PdfPrinter) {
-            console.error('❌ PdfPrinter not available');
+        if (!PdfPrinter) return null;
+
+        let customerName = 'Guest Customer';
+        let customerPhone = '';
+        let notFoundItems = [];
+        let outOfStockItems = [];
+        let pricing = {};
+
+        if (typeof arg5 === 'string' && Array.isArray(arg6)) {
+            customerName = arg4 || 'Guest Customer';
+            customerPhone = arg5;
+            notFoundItems = arg6 || [];
+            outOfStockItems = Array.isArray(arg7) ? arg7 : [];
+            pricing = (arg8 && typeof arg8 === 'object') ? arg8 : {};
+        } else if (typeof arg5 === 'string' && typeof arg6 === 'object' && arg6 !== null) {
+            customerName = arg4 || 'Guest Customer';
+            customerPhone = arg5;
+            pricing = arg6;
+        } else {
+            customerPhone = typeof arg4 === 'string' ? arg4 : '';
+            notFoundItems = Array.isArray(arg5) ? arg5 : [];
+            outOfStockItems = Array.isArray(arg6) ? arg6 : [];
+            pricing = (arg7 && typeof arg7 === 'object') ? arg7 : {};
+        }
+
+        const localDisc = Number(pricing.localDiscount);
+        const outDisc = Number(pricing.outstationDiscount);
+        if (!Number.isFinite(localDisc) || !Number.isFinite(outDisc)) {
+            console.error('❌ PDF: dynamic discount missing');
             return null;
         }
 
-        // Support both old and new function signatures
-        let customerName = 'Guest Customer';
-        let customerPhone = arg4;
-        let pricing = arg5 || {};
+        const advReq = Number.isFinite(Number(pricing.advanceRequired)) ? Number(pricing.advanceRequired) : 0;
+        const finalPayable = Number.isFinite(Number(pricing.finalPayable)) ? Number(pricing.finalPayable) : 0;
 
-        if (typeof arg5 === 'string') {
-            customerName = arg4 || 'Guest Customer';
-            customerPhone = arg5;
-            pricing = arg6 || {};
-        }
+        const printer = new PdfPrinter({ Roboto: { normal: 'Helvetica', bold: 'Helvetica-Bold' } });
 
-        const localDisc = Math.abs(parseFloat(pricing.localDiscount ?? 19.5));
-        const outDisc = Math.abs(parseFloat(pricing.outstationDiscount ?? 5));
-        const advReq = parseFloat(pricing.advanceRequired ?? 0);
-        const finalPayable = parseFloat(pricing.finalPayable ?? 0);
-
-        const printer = new PdfPrinter({
-            Roboto: {
-                normal: 'Helvetica',
-                bold: 'Helvetica-Bold',
-                italics: 'Helvetica-Oblique',
-                bolditalics: 'Helvetica-BoldOblique'
-            }
-        });
-
-        const tableBody = [
-            [
-                { text: '#', style: 'tableHeader' },
-                { text: 'Part Number', style: 'tableHeader' },
-                { text: 'Description', style: 'tableHeader' },
-                { text: 'Qty', style: 'tableHeader' },
-                { text: 'MRP (₹)', style: 'tableHeader' },
-                { text: 'Price (₹)', style: 'tableHeader' },
-                { text: 'Total (₹)', style: 'tableHeader' },
-                { text: 'Status', style: 'tableHeader' },
-                { text: 'Source', style: 'tableHeader' }
-            ]
-        ];
+        const tableBody = [[
+            { text: '#', style: 'tableHeader' },
+            { text: 'Part Number', style: 'tableHeader' },
+            { text: 'Description', style: 'tableHeader' },
+            { text: 'Qty', style: 'tableHeader' },
+            { text: 'MRP (₹)', style: 'tableHeader' },
+            { text: 'Price (₹)', style: 'tableHeader' },
+            { text: 'Total (₹)', style: 'tableHeader' },
+            { text: 'Status', style: 'tableHeader' },
+            { text: 'Source', style: 'tableHeader' }
+        ]];
 
         let rowIndex = 0;
         let totalMrp = 0, localMrp = 0, localPrice = 0, outMrp = 0, outPrice = 0, grandTotal = 0;
 
         for (const item of items) {
-            const part = String(item.part || '').trim();
-            const dbProd = await getProductMrpAndBilling(part);
-            const actualMrp = Number(dbProd.mrp ?? item.mrp ?? 0);
-
-            let source = String(item.source || '').toUpperCase();
-            if (!source || source === 'LOCAL') {
-                const distLoc = await getDistributorLocation(part);
-                source = distLoc || 'LOCAL';
-            }
-
-            const qty = Number(item.qty || 0);
+            const r = await resolveInvoiceItem(item, notFoundItems, outOfStockItems);
+            const actualMrp = r.mrp;
+            const qty = r.qty;
             const itemMrpTotal = actualMrp * qty;
 
             let unitPrice = 0;
-            if (source === 'OUTSTATION' || source === 'OUT') {
-                unitPrice = actualMrp > 0 ? actualMrp * (1 - outDisc / 100) : Number(item.price || 0);
+            if (r.source === 'OUTSTATION' || r.source === 'OUT') {
+                unitPrice = actualMrp * (1 - outDisc / 100);
                 outMrp += itemMrpTotal;
                 outPrice += unitPrice * qty;
             } else {
-                unitPrice = actualMrp > 0 ? actualMrp * (1 - localDisc / 100) : Number(item.price || 0);
+                unitPrice = actualMrp * (1 - localDisc / 100);
                 localMrp += itemMrpTotal;
                 localPrice += unitPrice * qty;
             }
@@ -2948,20 +2938,23 @@ async function generatePDFSummary(orderId, items, total, arg4, arg5, arg6) {
             totalMrp += itemMrpTotal;
             grandTotal += itemTotal;
 
+            const statusColor = r.status === 'Out of Stock' ? '#FF0000' :
+                                r.status === 'Not Found' ? '#FFA500' :
+                                r.status === 'Matched' ? '#0072B0' : '#008000';
+
             tableBody.push([
                 { text: (++rowIndex).toString(), alignment: 'center' },
-                { text: part || 'N/A', bold: true, alignment: 'center' },
-                { text: item.description || 'N/A' },
+                { text: r.part, bold: true, alignment: 'center' },
+                { text: r.description },
                 { text: qty.toString(), alignment: 'center' },
                 { text: actualMrp.toFixed(2), alignment: 'right' },
                 { text: unitPrice.toFixed(2), alignment: 'right' },
                 { text: itemTotal.toFixed(2), alignment: 'right', bold: true },
-                { text: 'In Stock', alignment: 'center', bold: true },
-                { text: source, alignment: 'center' }
+                { text: r.status, alignment: 'center', bold: true, color: statusColor },
+                { text: r.source, alignment: 'center' }
             ]);
         }
 
-        // Footer rows
         tableBody.push([
             { text: '', colSpan: 4, border: [false, false, false, false] }, {}, {}, {},
             { text: 'TOTAL MRP', alignment: 'right', bold: true },
@@ -2998,7 +2991,6 @@ async function generatePDFSummary(orderId, items, total, arg4, arg5, arg6) {
             { text: '', border: [true, false, true, true] }
         ]);
 
-        // Fetch Logo & QR
         const logoBuf = await fetchImageBuffer(LOGO_URL);
         const qrBuf = await fetchImageBuffer(QR_URL);
         const logoB64 = logoBuf ? `data:image/jpeg;base64,${logoBuf.toString('base64')}` : null;
@@ -3008,25 +3000,22 @@ async function generatePDFSummary(orderId, items, total, arg4, arg5, arg6) {
         if (logoB64) headerContent.push({ image: 'logo', width: 110, alignment: 'center', margin: [0, 0, 0, 5] });
         headerContent.push({ text: COMPANY_NAME, style: 'companyHeader', alignment: 'center' });
         headerContent.push({ text: COMPANY_ADDRESS, alignment: 'center', fontSize: 9, color: '#555555' });
-        headerContent.push({ text: `GSTIN: ${COMPANY_GSTIN} | Ph: ${COMPANY_PHONE} | ${COMPANY_EMAIL}`, alignment: 'center', fontSize: 9, color: '#555555', margin: [0, 0, 0, 2] });
-        headerContent.push({ text: `Web: ${COMPANY_WEBSITE}`, alignment: 'center', fontSize: 9, color: '#555555', margin: [0, 0, 0, 12] });
-        headerContent.push({
-            text: `Order ID: ${orderId} | Date: ${new Date().toLocaleDateString('en-GB')} | Customer: ${customerName} (${customerPhone})`,
-            alignment: 'center', bold: true, margin: [0, 0, 0, 12]
-        });
+        headerContent.push({ text: `GSTIN: ${COMPANY_GSTIN} | Ph: ${COMPANY_PHONE} | ${COMPANY_EMAIL}`, alignment: 'center', fontSize: 9, color: '#555555' });
+        headerContent.push({ text: `Web: ${COMPANY_WEBSITE}`, alignment: 'center', fontSize: 9, color: '#555555', margin: [0, 0, 0, 10] });
+        headerContent.push({ text: `Order ID: ${orderId} | Date: ${new Date().toLocaleDateString('en-GB')} | Customer: ${customerName} (${customerPhone})`, alignment: 'center', bold: true, margin: [0, 0, 0, 10] });
 
         const footerContent = [];
         if (qrB64) {
             footerContent.push({
                 columns: [
-                    { text: 'Scan QR Code to Pay\n(Please share payment screenshot)', alignment: 'left', bold: true, color: '#0072B0', margin: [0, 10, 0, 0] },
+                    { text: 'Scan QR Code to Pay\n(Please share payment screenshot)', alignment: 'left', bold: true, color: '#0072B0' },
                     { image: 'qr', width: 75, alignment: 'right' }
                 ],
                 margin: [0, 15, 0, 0]
             });
         }
 
-        const docDefinition = {
+        const docDef = {
             pageSize: 'A4',
             pageOrientation: 'landscape',
             pageMargins: [30, 30, 30, 30],
@@ -3035,13 +3024,7 @@ async function generatePDFSummary(orderId, items, total, arg4, arg5, arg6) {
                 ...(qrB64 && { qr: qrB64 })
             },
             content: headerContent.concat([
-                {
-                    table: {
-                        headerRows: 1,
-                        widths: ['4%', '15%', '28%', '5%', '10%', '12%', '12%', '7%', '7%'],
-                        body: tableBody
-                    }
-                },
+                { table: { headerRows: 1, widths: ['4%', '15%', '28%', '5%', '10%', '12%', '12%', '7%', '7%'], body: tableBody } },
                 ...footerContent
             ]),
             styles: {
@@ -3051,17 +3034,16 @@ async function generatePDFSummary(orderId, items, total, arg4, arg5, arg6) {
             defaultStyle: { fontSize: 9 }
         };
 
-        const pdfDoc = printer.createPdfKitDocument(docDefinition);
+        const pdfDoc = printer.createPdfKitDocument(docDef);
         return new Promise((resolve, reject) => {
             const chunks = [];
-            pdfDoc.on('data', chunk => chunks.push(chunk));
+            pdfDoc.on('data', c => chunks.push(c));
             pdfDoc.on('end', () => resolve(Buffer.concat(chunks)));
             pdfDoc.on('error', reject);
             pdfDoc.end();
         });
-
-    } catch (error) {
-        console.error('❌ PDF generation error:', error.message);
+    } catch (err) {
+        console.error('❌ PDF generation error:', err.message);
         return null;
     }
 }
@@ -3995,6 +3977,9 @@ console.log('✅ supplier_inventory table ready');
             });
         });
         console.log('✅ supplier_credit_notes table ready');
+               await ensureDistributorTable();
+        console.log('✅ distributor_stock table ready');
+
         await createIndexes();
         console.log('✅ All tables created/verified');
 
@@ -5339,58 +5324,228 @@ async function handleWhatsAppMessage(message, from) {
     try {
         const text = message.text?.body || '';
         console.log(`💬 Message: "${text}"`);
-        
+
         const cleaned = text.replace(/^["']|["']$/g, '').replace(/["']/g, '').replace(/\s+/g, ' ').trim();
         const msgLower = cleaned.toLowerCase().trim();
-// ============================================================
-// 🆕 FIRST-TIME USER DETECTION & REGISTRATION
-// ============================================================
 
-const isCustomer = await db.db.get(
-    `SELECT * FROM customers WHERE phone = ?`,
-    [from]
-);
+        const adminUser = isAdmin(from);
+        const adminKey = normalizePhone(ADMIN_PHONE);
+        const normalizedFrom = normalizePhone(from);
 
-const isSupplier = await db.db.get(
-    `SELECT * FROM supplier_access WHERE phone = ?`,
-    [from]
-);
+        // 👑 Explicit Admin help (never falls into customer flow)
+        if (adminUser && ['admin help', 'admin commands'].includes(msgLower)) {
+            await sendWhatsAppMessage(from,
+                `👑 *ADMIN COMMANDS*\n━━━━━━━━━━━━━━━━━━━━\n\n` +
+                `💰 *Discounts (your dynamic choice)*\n` +
+                `• \`set discount 18 5\`\n` +
+                `  (saves LOCAL% OUT% for "default" reply)\n` +
+                `• \`set daily default 18 5 [Adv] [Final]\`\n` +
+                `  (Option B: auto-generate all orders instantly)\n` +
+                `• \`cancel daily default\`\n` +
+                `  (back to asking you on every order)\n\n` +
+                `📦 *Distributor Stock Upload*\n` +
+                `• \`Distributor A Local.xlsx\`\n` +
+                `• \`Distributor B Outstation.xlsx\`\n\n` +
+                `🧾 *Customer Order Excel (punch on behalf)*\n` +
+                `• \`Customer_Order.xlsx\`\n` +
+                `• caption: \`customer order\`\n\n` +
+                `💾 *Sync* \`sync now\` | \`pending syncs\` | \`approve SYNC-0001\`\n\n` +
+                `🚫 While bot waits for your reply, send \`cancel\`.\n\n` +
+                `📞 ${CONFIG.businessPhone}`
+            );
+            return;
+        }
 
-const isDeliveryBoy = await db.db.get(
-    `SELECT * FROM delivery_boys WHERE phone = ?`,
-    [from]
-);
+        // Admin control commands that bypass pending interceptor
+        const isAdminControlCommand =
+            msgLower.startsWith('set discount') ||
+            msgLower.startsWith('set daily default') ||
+            ['cancel daily default', 'stop daily default', 'disable daily default',
+             'pending syncs', 'sync now', 'sync status', 'mongo status'].includes(msgLower) ||
+            msgLower.startsWith('approve sync-') ||
+            msgLower.startsWith('reject sync-') ||
+            msgLower.startsWith('admin ');
 
-const isRegistered = isCustomer || isSupplier || isDeliveryBoy;
-const isPending = pendingRegistration.has(from);
+        // 🚨 ADMIN PENDING STATE INTERCEPTOR
+        if (adminUser && pendingAdminActions.has(adminKey) && !isAdminControlCommand) {
+            const action = pendingAdminActions.get(adminKey);
 
-if (!isRegistered && !isPending) {
-    console.log(`🆕 New user detected: ${from}`);
-    
-    const regMatch = text.match(/^(customer|supplier|delivery|delivery boy)$/i);
-    if (regMatch) {
-        const role = regMatch[1].toLowerCase();
-        await startRegistration(from, role);
-        return;
-    }
-    
-    await sendWhatsAppMessage(from,
-        `👋 *Welcome to Auto Spares Solution!* 🚗\n\n` +
-        `I see you're new here! 🎉\n\n` +
-        `Please tell me who you are:\n\n` +
-        `1️⃣ *Customer* - Buy auto parts\n` +
-        `2️⃣ *Supplier* - Sell auto parts\n` +
-        `3️⃣ *Delivery Boy* - Deliver orders\n\n` +
-        `📝 *Just type:* "Customer", "Supplier", or "Delivery Boy"\n\n` +
-        `📞 Call: ${CONFIG.businessPhone}`
-    );
-    return;
-}
+            if (['cancel', 'abort', 'stop'].includes(msgLower)) {
+                pendingAdminActions.delete(adminKey);
+                adminActiveAction = null;
+                await sendWhatsAppMessage(from, `❌ Pending action canceled.`);
+                return;
+            }
 
-if (isPending && !isRegistered) {
-    await continueRegistration(from, message);
-    return;
-    }
+            if (action.type === 'DISTRIBUTOR_CHOICE') {
+                const chosenDist = action.distributors.find(d =>
+                    d.distributor_name.toLowerCase().includes(msgLower)
+                );
+                if (!chosenDist) {
+                    await sendWhatsAppMessage(from,
+                        `❌ Invalid distributor.\nReply with: ${action.distributors.map(d => d.distributor_name).join(', ')}\nOr reply \`cancel\`.`
+                    );
+                    return;
+                }
+
+                pendingAdminActions.delete(adminKey);
+
+                const exactProduct = await db.getProductExact(action.pendingItem.part);
+                if (exactProduct) {
+                    const billingPrice = exactProduct.billing_price || exactProduct.list_price || 0;
+                    const priceWithGST = billingPrice * 1.18;
+                    const total = priceWithGST * action.pendingItem.qty;
+                    const cart = await db.getCart(action.customerPhone);
+                    let cartItems = cart && cart.items ? JSON.parse(cart.items) : [];
+                    let cartTotal = cart && cart.total ? cart.total : 0;
+
+                    cartItems.push({
+                        part: exactProduct.part,
+                        description: exactProduct.description,
+                        qty: action.pendingItem.qty,
+                        price: priceWithGST,
+                        list_price: exactProduct.list_price,
+                        mrp: exactProduct.mrp,
+                        billing_price: billingPrice,
+                        stock: chosenDist.quantity || exactProduct.stock,
+                        requestedPart: action.pendingItem.part,
+                        source: chosenDist.location
+                    });
+                    cartTotal += total;
+                    await db.saveCart(action.customerPhone, cartItems, cartTotal, cartTotal);
+
+                    await sendWhatsAppMessage(action.customerPhone,
+                        `✅ *Distributor Assigned (${chosenDist.location})!*\n\n` +
+                        `*${exactProduct.part}* x${action.pendingItem.qty} added to cart.\n` +
+                        `📍 Source: *${chosenDist.location}*\n` +
+                        `Reply *"Confirm Order"* to finish.`
+                    );
+                }
+                return;
+            }
+
+            if (action.type === 'DISCOUNT_APPROVAL') {
+                // Dynamic discount only — no predecided fallback
+                let localDisc = null;
+                let outDisc = null;
+
+                if (['default', 'use default', 'saved'].includes(msgLower)) {
+                    if (currentPricingRules.localDiscount === null || currentPricingRules.outstationDiscount === null) {
+                        await sendWhatsAppMessage(from,
+                            `❌ No saved default discount exists.\n` +
+                            `Reply with exact percentages: \`LOCAL% OUT%\` (e.g., \`18 5\`).`
+                        );
+                        return;
+                    }
+                    localDisc = Number(currentPricingRules.localDiscount);
+                    outDisc = Number(currentPricingRules.outstationDiscount);
+                } else {
+                    const parts = msgLower.split(/\s+/);
+                    if (parts.length < 2) {
+                        await sendWhatsAppMessage(from,
+                            `❌ Send two numbers: \`LOCAL% OUT%\` (e.g., \`10 5\`).`
+                        );
+                        return;
+                    }
+                    localDisc = parseFloat(parts[0]);
+                    outDisc = parseFloat(parts[1]);
+
+                    if (!Number.isFinite(localDisc) || !Number.isFinite(outDisc) ||
+                        localDisc < 0 || localDisc > 100 || outDisc < 0 || outDisc > 100) {
+                        await sendWhatsAppMessage(from,
+                            `❌ Invalid discount.\nSend two numbers between 0 and 100, e.g. \`10 5\`.`
+                        );
+                        return;
+                    }
+                }
+
+                const pricingRules = {
+                    localDiscount: localDisc,
+                    outstationDiscount: outDisc,
+                    advanceRequired: action.advance ?? 0,
+                    finalPayable: action.final ?? 0
+                };
+
+                await sendWhatsAppMessage(from,
+                    `⏳ Generating Invoice for ${action.customerName}\n` +
+                    `LOCAL: ${localDisc}% | OUTSTATION: ${outDisc}%`
+                );
+
+                const excelBuffer = await generateExcelSummary(
+                    action.orderId, action.items, action.total,
+                    action.customerName, action.customerPhone,
+                    action.notFoundItems || [], action.outOfStockItems || [],
+                    pricingRules
+                );
+
+                const pdfBuffer = await generatePDFSummary(
+                    action.orderId, action.items, action.total,
+                    action.customerName, action.customerPhone,
+                    action.notFoundItems || [], action.outOfStockItems || [],
+                    pricingRules
+                );
+
+                if (excelBuffer) {
+                    await sendDocumentMessage(action.customerPhone, excelBuffer, `${action.orderId}_Summary.xlsx`, `📊 Order Summary`);
+                    await sendDocumentMessage(from, excelBuffer, `${action.orderId}_Admin.xlsx`, `👑 Admin Copy`);
+                }
+                if (pdfBuffer) {
+                    await sendDocumentMessage(action.customerPhone, pdfBuffer, `${action.orderId}_Summary.pdf`, `📄 Order Summary`);
+                    await sendDocumentMessage(from, pdfBuffer, `${action.orderId}_Admin.pdf`, `👑 Admin Copy`);
+                }
+
+                adminActiveAction = null;
+                pendingAdminActions.delete(adminKey);
+
+                if (adminOrderQueue.length > 0) {
+                    const nextOrder = adminOrderQueue.shift();
+                    adminActiveAction = nextOrder;
+                    pendingAdminActions.set(adminKey, nextOrder);
+                    await sendWhatsAppMessage(from,
+                        `🚨 *NEXT PENDING ORDER*\n` +
+                        `👤 Customer: *${nextOrder.customerName}*\n` +
+                        `💰 Total: ₹${nextOrder.total.toFixed(2)}\n\n` +
+                        `Reply with dynamic discount: \`LOCAL% OUT%\` (e.g. \`10 5\`) or \`cancel\`.`
+                    );
+                } else {
+                    await sendWhatsAppMessage(from, `✅ All pending orders cleared.`);
+                }
+                return;
+            }
+        }
+
+        // Soft registration (never blocks admin)
+        const isCustomer = await db.db.get(`SELECT * FROM customers WHERE phone = ?`, [from]);
+        const isSupplier = await db.db.get(`SELECT * FROM supplier_access WHERE phone = ?`, [from]);
+        const isDeliveryBoy = await db.db.get(`SELECT * FROM delivery_boys WHERE phone = ?`, [from]);
+
+        const isRegistered = isCustomer || isSupplier || isDeliveryBoy || adminUser;
+        const isPending = pendingRegistration.has(from);
+
+        if (!isRegistered && !isPending) {
+            const regMatch = text.match(/^(customer|supplier|delivery|delivery boy)$/i);
+            if (regMatch) {
+                await startRegistration(from, regMatch[1].toLowerCase());
+                return;
+            }
+
+            const promptKey = `prompted_guest_${from}`;
+            if (!messageCache.has(promptKey)) {
+                messageCache.set(promptKey, true);
+                await sendWhatsAppMessage(from,
+                    `👋 *Welcome to Auto Spares Solution!*\n\n` +
+                    `🔍 Type a part number to search/order immediately.\n` +
+                    `👤 Want registration? Reply *Customer*, *Supplier*, or *Delivery Boy*.\n\n` +
+                    `📞 Call: ${CONFIG.businessPhone}`
+                );
+            }
+            // No return — let user flow continue
+        }
+
+        if (isPending && !isRegistered) {
+            await continueRegistration(from, message);
+            return;
+        }
         // ============================================================
         // 🛡️ STEP 1: ADMIN COMMANDS
         // ============================================================
@@ -5400,6 +5555,69 @@ if (isPending && !isRegistered) {
 // ============================================================
 
 if (isAdmin(from)) {
+            // 🆕 DYNAMIC DISCOUNT / AUTO-APPROVE COMMANDS
+        if (msgLower.startsWith('set discount')) {
+            const parts = text.replace(/set discount/i, '').trim().split(/\s+/).filter(p => p);
+            if (parts.length < 2) {
+                await sendWhatsAppMessage(from, `📝 Format: set discount LOCAL% OUT% [Advance] [Final]`);
+                return;
+            }
+            const l = parseFloat(parts[0]);
+            const o = parseFloat(parts[1]);
+            if (!Number.isFinite(l) || !Number.isFinite(o) || l < 0 || l > 100 || o < 0 || o > 100) {
+                await sendWhatsAppMessage(from, `❌ Invalid discount. Use 0-100.`);
+                return;
+            }
+            currentPricingRules.localDiscount = l;
+            currentPricingRules.outstationDiscount = o;
+            currentPricingRules.advanceRequired = parseFloat(parts[2] || 0) || 0;
+            currentPricingRules.finalPayable = parseFloat(parts[3] || 0) || 0;
+
+            await sendWhatsAppMessage(from,
+                `✅ *Default Discounts Saved (Dynamic)*\n` +
+                `LOCAL: ${l}% | OUTSTATION: ${o}%\n` +
+                `ADV: ₹${currentPricingRules.advanceRequired} | FINAL: ₹${currentPricingRules.finalPayable}\n\n` +
+                `At order confirmation, you can reply \`default\` to use these, or type other numbers.`
+            );
+            return;
+        }
+
+        if (msgLower.startsWith('set daily default')) {
+            const parts = text.replace(/set daily default/i, '').trim().split(/\s+/).filter(p => p);
+            if (parts.length < 2) {
+                await sendWhatsAppMessage(from, `📝 Format: set daily default LOCAL% OUT% [Advance] [Final]`);
+                return;
+            }
+            const l = parseFloat(parts[0]);
+            const o = parseFloat(parts[1]);
+            if (!Number.isFinite(l) || !Number.isFinite(o) || l < 0 || l > 100 || o < 0 || o > 100) {
+                await sendWhatsAppMessage(from, `❌ Invalid discount. Use 0-100.`);
+                return;
+            }
+            autoApprovePricing = {
+                localDiscount: l,
+                outstationDiscount: o,
+                advanceRequired: parseFloat(parts[2] || 0) || 0,
+                finalPayable: parseFloat(parts[3] || 0) || 0
+            };
+            await sendWhatsAppMessage(from,
+                `✅ *Option B Activated (Auto-Approve)*\n` +
+                `LOCAL: ${l}% | OUTSTATION: ${o}%\n` +
+                `All confirmations generate instantly with these numbers.\n\n` +
+                `Type \`cancel daily default\` to return to dynamic prompt.`
+            );
+            return;
+        }
+
+        if (['cancel daily default', 'stop daily default', 'disable daily default'].includes(msgLower)) {
+            if (!autoApprovePricing) {
+                await sendWhatsAppMessage(from, `⚠️ Auto-Approve is not active.`);
+                return;
+            }
+            autoApprovePricing = null;
+            await sendWhatsAppMessage(from, `✅ *Auto-Approve Canceled.*\nYou will be asked dynamically for discounts on every order.`);
+            return;
+        }
         // ============================================================
     // 🆕 ADD SUPPLIER COMMAND
     // ============================================================
@@ -8996,42 +9214,116 @@ if (isAdmin(from) && (msgLower === 'all payments' || msgLower === 'payments summ
             await sendWhatsAppMessage(from, reply);
             return;
         }
-        // ============================================================
-        // 2️⃣ CONFIRM ORDER
+                // ============================================================
+        // 2️⃣ CONFIRM ORDER — Dynamic admin discount / Option B
         // ============================================================
         if (msgLower === 'confirm order' || msgLower === 'confirm') {
             console.log(`🛒 Customer confirming order: ${from}`);
-            
+
             const cart = await db.getCart(from);
             if (cart && cart.items) {
-                const items = JSON.parse(cart.items);
-                
-                if (items.length === 0) {
+                const rawItems = JSON.parse(cart.items);
+
+                if (rawItems.length === 0) {
                     await sendWhatsAppMessage(from, '🛒 Your cart is empty. Add items first!');
                     return;
                 }
-                
-                const outOfStockItems = items
-                    .filter(item => item.stock === 0 || item.stock === undefined)
-                    .map(item => item.part);
-                
-                const notFoundItems = items
-                    .filter(item => item.requestedPart && item.requestedPart !== item.part)
-                    .map(item => item.requestedPart);
-                
+
+                // Refresh daily distributor stock/source
+                const refreshedItems = [];
+                const refreshedOutOfStock = [];
+                const refreshedNotFound = [];
+
+                for (const it of rawItems) {
+                    const stockInfo = await resolvePartStockAndSource(it.part, it.source, it.stock);
+                    const updated = { ...it, source: stockInfo.source };
+                    if (stockInfo.isOutOfStock) {
+                        updated.stock = 0;
+                        refreshedOutOfStock.push(it.part);
+                    }
+                    if (!stockInfo.existsInDistributor) {
+                        const prod = await db.getProductExact(it.part);
+                        if (!prod) refreshedNotFound.push(it.part);
+                    }
+                    refreshedItems.push(updated);
+                }
+
+                const rawPhone = from;
+                const cleanPhone = normalizePhone(from);
+                const custRecord = await db.db.get(
+                    `SELECT name FROM customers WHERE phone = ? OR phone = ? OR phone = ? OR phone LIKE ?`,
+                    [rawPhone, cleanPhone, `+${from}`, `%${cleanPhone}%`]
+                );
+                const customerName = (custRecord && custRecord.name) ? custRecord.name : 'Guest Customer';
                 const orderId = `ORD-${Date.now().toString().slice(-6)}`;
-                await db.saveOrder(orderId, from, items, cart.total);
-                await db.clearCart(from);
-                
-                await alertSystem.sendOrderConfirmation(from, orderId, items, cart.total, outOfStockItems, notFoundItems);
-                await alertSystem.sendNewOrderAlert(orderId, from, items, cart.total);
-                
+
+                // OPTION B: only when Admin explicitly set daily default
+                if (autoApprovePricing) {
+                    await sendWhatsAppMessage(from, `⏳ Order Confirmed! Auto-generating invoice...`);
+                    await db.saveOrder(orderId, from, refreshedItems, cart.total);
+                    await db.clearCart(from);
+
+                    const excelBuffer = await generateExcelSummary(
+                        orderId, refreshedItems, cart.total,
+                        customerName, from,
+                        refreshedNotFound, refreshedOutOfStock,
+                        autoApprovePricing
+                    );
+                    const pdfBuffer = await generatePDFSummary(
+                        orderId, refreshedItems, cart.total,
+                        customerName, from,
+                        refreshedNotFound, refreshedOutOfStock,
+                        autoApprovePricing
+                    );
+
+                    if (excelBuffer) {
+                        await sendDocumentMessage(from, excelBuffer, `${orderId}_Summary.xlsx`, `📊 Order Summary`);
+                        await sendDocumentMessage(ADMIN_PHONE, excelBuffer, `${orderId}_Admin.xlsx`, `👑 Admin Copy`);
+                    }
+                    if (pdfBuffer) {
+                        await sendDocumentMessage(from, pdfBuffer, `${orderId}_Summary.pdf`, `📄 Order Summary`);
+                        await sendDocumentMessage(ADMIN_PHONE, pdfBuffer, `${orderId}_Admin.pdf`, `👑 Admin Copy`);
+                    }
+                    return;
+                }
+
+                // OPTION A: Pause and ask Admin dynamically
+                const newOrderAction = {
+                    type: 'DISCOUNT_APPROVAL',
+                    customerPhone: from,
+                    customerName,
+                    items: refreshedItems,
+                    notFoundItems: refreshedNotFound,
+                    outOfStockItems: refreshedOutOfStock,
+                    total: cart.total,
+                    orderId
+                };
+
+                const adminKey = normalizePhone(ADMIN_PHONE);
+
+                if (adminActiveAction) {
+                    adminOrderQueue.push(newOrderAction);
+                    await sendWhatsAppMessage(from, `⏳ Order received! You are in line...`);
+                    await sendWhatsAppMessage(ADMIN_PHONE, `📥 Order Queued (${adminOrderQueue.length})`);
+                } else {
+                    adminActiveAction = newOrderAction;
+                    pendingAdminActions.set(adminKey, newOrderAction);
+                    await sendWhatsAppMessage(from, `⏳ Order received! Waiting for Admin pricing approval...`);
+                    await sendWhatsAppMessage(ADMIN_PHONE,
+                        `🚨 *ORDER CONFIRMATION*\n` +
+                        `👤 Customer: *${customerName}* (${cleanPhone})\n` +
+                        `📦 Items: ${refreshedItems.length}\n` +
+                        `💰 Total (Est): ₹${cart.total.toFixed(2)}\n\n` +
+                        `Enter your dynamic discount:\n` +
+                        `*Reply format:* \`LOCAL% OUT%\` (e.g. \`10 5\`)\n` +
+                        `Or reply \`cancel\`.`
+                    );
+                }
                 return;
             }
             await sendWhatsAppMessage(from, '🛒 Your cart is empty. Add items first!');
             return;
         }
-
         // ============================================================
         // 3️⃣ CLEAR CART
         // ============================================================
@@ -9173,11 +9465,18 @@ if (isAdmin(from) && (msgLower === 'all payments' || msgLower === 'payments summ
             
             const results = await Promise.all(searchPromises);
             
-            for (const { item, product } of results) {
+                        for (const { item, product } of results) {
                 if (product) {
                     const billingPrice = product.billing_price || product.list_price || 0;
                     const priceWithGST = billingPrice * 1.18;
-                    
+
+                    // 🆕 CHECK DAILY DISTRIBUTOR STOCK FOR SOURCE + OUT OF STOCK
+                    const stockInfo = await resolvePartStockAndSource(
+                        product.part,
+                        null,
+                        product.stock
+                    );
+
                     foundItems.push({
                         part: product.part,
                         requestedPart: item.part,
@@ -9187,7 +9486,8 @@ if (isAdmin(from) && (msgLower === 'all payments' || msgLower === 'payments summ
                         list_price: product.list_price,
                         mrp: product.mrp,
                         billing_price: billingPrice,
-                        stock: product.stock,
+                        stock: stockInfo.isOutOfStock ? 0 : product.stock,
+                        source: stockInfo.source, // 🆕 LOCAL or OUTSTATION
                         brand: product.brand,
                         make: product.make,
                         model: product.model
@@ -9195,7 +9495,7 @@ if (isAdmin(from) && (msgLower === 'all payments' || msgLower === 'payments summ
                     
                     total += priceWithGST * (item.qty || 1);
                     
-                    if (product.stock === 0) {
+                    if (product.stock === 0 || stockInfo.isOutOfStock) {
                         outOfStock.push(product.part);
                         await alertSystem.sendOutOfStockAlert(from, product.part, product.description);
                         try {
@@ -9220,7 +9520,7 @@ if (isAdmin(from) && (msgLower === 'all payments' || msgLower === 'payments summ
                 return;
             }
             
-            const cartItems = foundItems.map(item => ({
+                       const cartItems = foundItems.map(item => ({
                 part: item.part,
                 description: item.description,
                 qty: item.qty,
@@ -9229,7 +9529,8 @@ if (isAdmin(from) && (msgLower === 'all payments' || msgLower === 'payments summ
                 mrp: item.mrp,
                 billing_price: item.billing_price,
                 stock: item.stock,
-                requestedPart: item.requestedPart || item.part
+                requestedPart: item.requestedPart || item.part,
+                source: item.source || 'LOCAL' // 🆕 SAVE SOURCE IN CART
             }));
             
             await db.saveCart(from, cartItems, total, total);
@@ -9271,28 +9572,47 @@ if (isAdmin(from) && (msgLower === 'all payments' || msgLower === 'payments summ
             return;
         }
 
-        // 7️⃣ Part number with quantity
+               // 7️⃣ Part number with quantity
         const partWithQty = cleaned.match(/\b([A-Z0-9]{5,20})\s*(\d+)\b/);
         if (partWithQty) {
-            const partNumber = partWithQty[1];
+            const partNumber = partWithQty[1].toUpperCase();
             const quantity = parseInt(partWithQty[2]);
             console.log(`🔍 Part with quantity: ${partNumber} x${quantity}`);
-            
-            const exactProduct = await db.getProductExact(partNumber);
+
+            const exactProduct = await db.getProductExact(partNumber) || await db.getProduct(partNumber);
+            const distStock = await getDistributorsForPart(partNumber);
+
+            if (distStock.length > 1) {
+                pendingAdminActions.set(normalizePhone(ADMIN_PHONE), {
+                    type: 'DISTRIBUTOR_CHOICE',
+                    customerPhone: from,
+                    distributors: distStock,
+                    pendingItem: { part: partNumber, qty: quantity }
+                });
+                await sendWhatsAppMessage(from, `⏳ Checking stock with suppliers...`);
+                let adminMsg = `🚨 *DISTRIBUTOR CLASH*\nCustomer ${from} wants ${partNumber} x${quantity}.\n\nAvailable:\n`;
+                distStock.forEach(d => adminMsg += `- ${d.distributor_name} (${d.location}) — Qty ${d.quantity}\n`);
+                adminMsg += `\nReply with Distributor Name.`;
+                await sendWhatsAppMessage(ADMIN_PHONE, adminMsg);
+                return;
+            }
+
+            const stockInfo = await resolvePartStockAndSource(
+                partNumber,
+                distStock[0]?.location || null,
+                exactProduct?.stock
+            );
+            const itemSource = stockInfo.source;
+
             if (exactProduct) {
                 const billingPrice = exactProduct.billing_price || exactProduct.list_price || 0;
                 const priceWithGST = billingPrice * 1.18;
                 const total = priceWithGST * quantity;
-                
+
                 const cart = await db.getCart(from);
-                let cartItems = [];
-                let cartTotal = 0;
-                
-                if (cart && cart.items) {
-                    cartItems = JSON.parse(cart.items);
-                    cartTotal = cart.total || 0;
-                }
-                
+                let cartItems = cart && cart.items ? JSON.parse(cart.items) : [];
+                let cartTotal = cart && cart.total ? cart.total : 0;
+
                 const newItem = {
                     part: exactProduct.part,
                     description: exactProduct.description,
@@ -9301,26 +9621,28 @@ if (isAdmin(from) && (msgLower === 'all payments' || msgLower === 'payments summ
                     list_price: exactProduct.list_price,
                     mrp: exactProduct.mrp,
                     billing_price: billingPrice,
-                    stock: exactProduct.stock,
-                    requestedPart: partNumber
+                    stock: stockInfo.isOutOfStock ? 0 : (distStock[0]?.quantity ?? exactProduct.stock),
+                    requestedPart: partNumber,
+                    source: itemSource
                 };
-                
+
                 cartItems.push(newItem);
                 cartTotal += total;
-                
                 await db.saveCart(from, cartItems, cartTotal, cartTotal);
-                
+
                 let reply = `🛒 *ADDED TO CART*\n━━━━━━━━━━━━━━━━━━━━\n\n`;
                 reply += `*${exactProduct.part}* x${quantity}\n`;
                 reply += `📝 ${exactProduct.description}\n`;
+                reply += `📍 Source: *${itemSource}*\n`;
                 if (exactProduct.list_price > 0) reply += `💰 LIST PRICE: ₹${exactProduct.list_price.toFixed(2)}\n`;
                 if (exactProduct.mrp > 0) reply += `💰 MRP PRICE: ₹${exactProduct.mrp.toFixed(2)}\n`;
                 reply += `💳 ₹${priceWithGST.toFixed(2)} × ${quantity} = ₹${total.toFixed(2)}\n\n`;
                 reply += `━━━━━━━━━━━━━━━━━━━━\n`;
                 reply += `💰 *Cart Total: ₹${cartTotal.toFixed(2)}* (incl. GST)\n`;
                 reply += `━━━━━━━━━━━━━━━━━━━━\n\n`;
-                if (exactProduct.stock === 0) {
-                    reply += `⚠️ Out of Stock\n🔔 We'll notify you when available.\n\n`;
+
+                if (stockInfo.isOutOfStock) {
+                    reply += `⚠️ Out of Stock\n`;
                     await alertSystem.sendOutOfStockAlert(from, exactProduct.part, exactProduct.description);
                 } else if (exactProduct.stock < quantity) {
                     reply += `⚠️ Only ${exactProduct.stock} available (requested ${quantity})\n\n`;
@@ -9555,27 +9877,62 @@ async function handleDocumentMessage(message, from) {
         const filename = doc.filename || 'document.pdf';
         const mimeType = doc.mime_type || '';
         const docId = doc.id;
-        
+        const caption = doc.caption || '';
+
         console.log(`📁 Processing document from ${from}: ${filename}`);
-        
-        const isExcel = mimeType.includes('spreadsheet') || 
-                       mimeType.includes('excel') || 
-                       filename.endsWith('.xlsx') || 
-                       filename.endsWith('.xls') || 
-                       filename.endsWith('.csv');
-        const isPDF = mimeType === 'application/pdf' || filename.endsWith('.pdf');
+
+        const isExcel = mimeType.includes('spreadsheet') ||
+                        mimeType.includes('excel') ||
+                        /\.(xlsx|xls|csv)$/i.test(filename);
+        const isPDF = mimeType === 'application/pdf' || /\.pdf$/i.test(filename);
         const isImage = mimeType.startsWith('image/');
-        
+
+        const uploadMode = classifyAdminDocument(filename, caption, mimeType);
+
+        // 📦 ADMIN DISTRIBUTOR STOCK UPLOAD — returns immediately
+        if (isAdmin(from) && isExcel && uploadMode === 'DISTRIBUTOR_STOCK') {
+            console.log(`📦 ADMIN DISTRIBUTOR STOCK UPLOAD DETECTED: ${filename}`);
+            await sendWhatsAppMessage(from, `📥 Processing Distributor File: ${filename}...`);
+
+            const distBuffer = await withTimeout(
+                downloadMediaWithToken(docId),
+                30000,
+                'Distributor file download timed out'
+            );
+
+            const result = await processDistributorFile(distBuffer, filename);
+
+            if (result.success) {
+                await sendWhatsAppMessage(from,
+                    `✅ *Distributor Stock Loaded!*\n` +
+                    `━━━━━━━━━━━━━━━━━━━━\n` +
+                    `🏢 Distributor: ${result.distName}\n` +
+                    `📍 Location: ${result.location}\n` +
+                    `📦 Products: ${result.imported}\n\n` +
+                    `_Treated as DISTRIBUTOR STOCK, not customer order._`
+                );
+            } else {
+                await sendWhatsAppMessage(from, `❌ Distributor upload error: ${result.error}`);
+            }
+            return;
+        }
+
         if (!isExcel && !isPDF && !isImage) {
-            await sendWhatsAppMessage(from, 
+            await sendWhatsAppMessage(from,
                 `📁 *Document Received!*\n\n` +
                 `We process Excel, PDF, and Image files for bulk orders.\n\n` +
                 `📞 Call: ${CONFIG.businessPhone}`
             );
             return;
         }
-        
-        await sendWhatsAppMessage(from, 
+
+        if (isAdmin(from) && isExcel && uploadMode === 'CUSTOMER_ORDER') {
+            await sendWhatsAppMessage(from,
+                `🧾 Admin order file detected: ${filename}\nProcessing as CUSTOMER ORDER...`
+            );
+        }
+
+        await sendWhatsAppMessage(from,
             `📄 *Processing Your Document...*\n\n` +
             `⏳ Please wait...\n\n` +
             `📁 File: ${filename}`
@@ -9872,7 +10229,7 @@ Document: ${filename}`;
             return;
         }
         
-        const cartItems = foundItems.map(item => ({
+                const cartItems = foundItems.map(item => ({
             part: item.part,
             description: item.description,
             qty: item.qty,
@@ -9881,7 +10238,8 @@ Document: ${filename}`;
             mrp: item.mrp,
             billing_price: item.billing_price,
             stock: item.stock,
-            requestedPart: item.requestedPart || item.part
+            requestedPart: item.requestedPart || item.part,
+            source: item.source || 'LOCAL'
         }));
         
         await db.saveCart(from, cartItems, total, total);
