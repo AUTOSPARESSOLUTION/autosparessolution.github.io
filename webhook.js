@@ -2432,8 +2432,12 @@ console.log('🔐 Sync Approval System ready — auto-sync DISABLED');
 // 📤 SEND IMAGE MESSAGE
 // ============================================================
 
-async function sendImageMessage(to, imageUrl, caption) {
+async function sendImageMessage(to, imageUrl, caption, options = {}) {
     try {
+        if (!canSendOutbound(to, options)) {
+            console.log(`⛔ Image send blocked for ${normalizePhone(to)}`);
+            return null;
+        }
         const normalizedPhone = to.replace(/\D/g, '');
         
         const response = await fetch(imageUrl);
@@ -2495,8 +2499,12 @@ async function sendImageMessage(to, imageUrl, caption) {
 // 📤 SEND IMAGE BUFFER (For Brochure)
 // ============================================================
 
-async function sendImageBuffer(to, buffer, caption) {
+async function sendImageBuffer(to, buffer, caption, options = {}) {
     try {
+        if (!canSendOutbound(to, options)) {
+            console.log(`⛔ Image buffer send blocked for ${normalizePhone(to)}`);
+            return null;
+        }
         const normalizedPhone = to.replace(/\D/g, '');
         
         const formData = new FormData();
@@ -3080,7 +3088,7 @@ async function generatePDFSummary(orderId, items, total, arg4, arg5, arg6, arg7,
 // 📤 SEND DOCUMENT MESSAGE + SAVE FOR DIRECT DOWNLOAD
 // ============================================================
 
-async function sendDocumentMessage(to, buffer, filename, caption) {
+async function sendDocumentMessage(to, buffer, filename, caption, options = {}) {
     const safeName = String(filename || 'document.bin').replace(/[^a-zA-Z0-9._-]/g, '_');
     let downloadUrl = '';
 
@@ -3095,9 +3103,15 @@ async function sendDocumentMessage(to, buffer, filename, caption) {
 
         const baseUrl = (process.env.RENDER_EXTERNAL_URL || 'https://assist-whatsapp-webhook.onrender.com').replace(/\/$/, '');
         downloadUrl = `${baseUrl}/downloads/${encodeURIComponent(safeName)}`;
-        console.log(`💾 Saved file for direct download: ${downloadUrl}`);
+               console.log(`💾 Saved file for direct download: ${downloadUrl}`);
     } catch (saveErr) {
         console.error('⚠️ Could not save file to downloads folder:', saveErr.message);
+    }
+
+    // 🔒 Reactive-only guard: save file above, but do NOT auto-send
+    if (!canSendOutbound(to, options)) {
+        console.log(`⛔ Document send blocked for ${normalizePhone(to)} — saved only`);
+        return null;
     }
 
     // 2️⃣ TRY SENDING VIA WHATSAPP (may fail if Meta blocked)
@@ -5518,13 +5532,13 @@ async function handleWhatsAppMessage(message, from) {
                     pricingRules
                 );
 
-                if (excelBuffer) {
-                    await sendDocumentMessage(action.customerPhone, excelBuffer, `${action.orderId}_Summary.xlsx`, `📊 Order Summary`);
-                    await sendDocumentMessage(from, excelBuffer, `${action.orderId}_Admin.xlsx`, `👑 Admin Copy`);
+                                if (excelBuffer) {
+                    await sendDocumentMessage(action.customerPhone, excelBuffer, `${action.orderId}_Summary.xlsx`, `📊 Order Summary`, { adminTriggered: true });
+                    await sendDocumentMessage(from, excelBuffer, `${action.orderId}_Admin.xlsx`, `👑 Admin Copy`, { adminTriggered: true });
                 }
                 if (pdfBuffer) {
-                    await sendDocumentMessage(action.customerPhone, pdfBuffer, `${action.orderId}_Summary.pdf`, `📄 Order Summary`);
-                    await sendDocumentMessage(from, pdfBuffer, `${action.orderId}_Admin.pdf`, `👑 Admin Copy`);
+                    await sendDocumentMessage(action.customerPhone, pdfBuffer, `${action.orderId}_Summary.pdf`, `📄 Order Summary`, { adminTriggered: true });
+                    await sendDocumentMessage(from, pdfBuffer, `${action.orderId}_Admin.pdf`, `👑 Admin Copy`, { adminTriggered: true });
                 }
 
                 adminActiveAction = null;
