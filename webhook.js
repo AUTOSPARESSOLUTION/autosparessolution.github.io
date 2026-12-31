@@ -1920,6 +1920,68 @@ function isAdmin(phone) {
     const normalizedAdmin = normalizePhone(ADMIN_PHONE);
     return normalizedFrom === normalizedAdmin;
 }
+
+// ============================================================
+// 🆕 HELPERS (paste these 4 functions here)
+// ============================================================
+
+function classifyAdminDocument(filename, caption, mimeType) {
+    const isExcel = /\.(xlsx|xls|csv)$/i.test(String(filename || '')) ||
+                    /spreadsheet|excel|csv/i.test(String(mimeType || ''));
+    if (!isExcel) return 'OTHER';
+
+    const fname = String(filename || '').toLowerCase();
+    const cap = String(caption || '').toLowerCase();
+
+    if (/\b(customer|order|punch|bulk)\b/.test(cap) && !/\b(distributor|stock)\b/.test(cap)) return 'CUSTOMER_ORDER';
+    if (/\b(distributor|stock|outstation)\b/.test(cap) || /\blocal\b/.test(cap)) return 'DISTRIBUTOR_STOCK';
+
+    if (/\b(order|customer|punch|bulk)\b/.test(fname) && !/\b(distributor|stock)\b/.test(fname)) return 'CUSTOMER_ORDER';
+
+    if (/(distributor|stock)/i.test(fname) || /(outstation|outside)/i.test(fname) ||
+        /\bout\b/i.test(fname) || /\blocal\b/i.test(fname)) {
+        return 'DISTRIBUTOR_STOCK';
+    }
+
+    return 'CUSTOMER_ORDER';
+}
+
+async function getEffectiveDistributorStock(part, systemStock = null) {
+    const stockInfo = await resolvePartStockAndSource(part, null, systemStock);
+    const hasDistributorStock = stockInfo.existsInDistributor &&
+                                !stockInfo.isOutOfStock &&
+                                Number(stockInfo.availableQty || 0) > 0;
+    return {
+        stockInfo,
+        hasDistributorStock,
+        isOutOfStock: !hasDistributorStock,
+        availableQty: hasDistributorStock ? Number(stockInfo.availableQty || 0) : 0,
+        source: stockInfo.source,
+        sourceName: stockInfo.sourceName,
+        existsInDistributor: stockInfo.existsInDistributor,
+        stockOrigin: stockInfo.stockOrigin,
+        distributorSummary: stockInfo.distributorSummary
+    };
+}
+
+function getCartMrpTotal(cartItems) {
+    return (cartItems || []).reduce((sum, it) => {
+        const qty = Number(it.qty || 0);
+        const mrp = Number(it.mrp || 0);
+        const fallback = Number(it.price || 0);
+        return sum + (mrp > 0 ? mrp : fallback) * qty;
+    }, 0);
+}
+
+function getCartBillingGstTotal(cartItems) {
+    return (cartItems || []).reduce((sum, it) => {
+        const qty = Number(it.qty || 0);
+        const billing = Number(it.billing_price || 0);
+        const price = Number(it.price || 0);
+        const unit = billing > 0 ? billing * 1.18 : price;
+        return sum + unit * qty;
+    }, 0);
+}
 // ============================================================
 // 🔒 REACTIVE-ONLY MODE
 // No proactive/auto outbound messages. Only reply when inbound
