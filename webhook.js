@@ -9681,7 +9681,7 @@ if (isAdmin(from) && (msgLower === 'all payments' || msgLower === 'payments summ
             return;
         }
 
-               // 7️⃣ Part number with quantity
+                      // 7️⃣ Part number with quantity
         const partWithQty = cleaned.match(/\b([A-Z0-9]{5,20})\s*(\d+)\b/);
         if (partWithQty) {
             const partNumber = partWithQty[1].toUpperCase();
@@ -9706,12 +9706,8 @@ if (isAdmin(from) && (msgLower === 'all payments' || msgLower === 'payments summ
                 return;
             }
 
-            const stockInfo = await resolvePartStockAndSource(
-                partNumber,
-                distStock[0]?.location || null,
-                exactProduct?.stock
-            );
-            const itemSource = stockInfo.source;
+            // 🆕 ONE resolver used for stock, source, GitHub fallback, out-of-stock
+            const eff = await getEffectiveDistributorStock(partNumber, exactProduct?.stock);
 
             if (exactProduct) {
                 const billingPrice = exactProduct.billing_price || exactProduct.list_price || 0;
@@ -9730,19 +9726,20 @@ if (isAdmin(from) && (msgLower === 'all payments' || msgLower === 'payments summ
                     list_price: exactProduct.list_price,
                     mrp: exactProduct.mrp,
                     billing_price: billingPrice,
-                    stock: stockInfo.isOutOfStock ? 0 : (distStock[0]?.quantity ?? exactProduct.stock),
+                    stock: eff.availableQty,        // 🆕 accumulated distributor qty (0 if Out of Stock)
                     requestedPart: partNumber,
-                    source: itemSource
+                    source: eff.source              // 🆕 LOCAL / OUTSTATION / GITHUB
                 };
 
                 cartItems.push(newItem);
                 cartTotal += total;
                 await db.saveCart(from, cartItems, cartTotal, cartTotal);
 
+                // 🆕 Reply: keep as before, but use eff for out-of-stock / short-stock
                 let reply = `🛒 *ADDED TO CART*\n━━━━━━━━━━━━━━━━━━━━\n\n`;
                 reply += `*${exactProduct.part}* x${quantity}\n`;
                 reply += `📝 ${exactProduct.description}\n`;
-                reply += `📍 Source: *${itemSource}*\n`;
+                reply += `📍 Source: *${eff.source}*\n`;
                 if (exactProduct.list_price > 0) reply += `💰 LIST PRICE: ₹${exactProduct.list_price.toFixed(2)}\n`;
                 if (exactProduct.mrp > 0) reply += `💰 MRP PRICE: ₹${exactProduct.mrp.toFixed(2)}\n`;
                 reply += `💳 ₹${priceWithGST.toFixed(2)} × ${quantity} = ₹${total.toFixed(2)}\n\n`;
@@ -9750,12 +9747,13 @@ if (isAdmin(from) && (msgLower === 'all payments' || msgLower === 'payments summ
                 reply += `💰 *Cart Total: ₹${cartTotal.toFixed(2)}* (incl. GST)\n`;
                 reply += `━━━━━━━━━━━━━━━━━━━━\n\n`;
 
-                if (stockInfo.isOutOfStock) {
-                    reply += `⚠️ Out of Stock\n`;
+                if (eff.isOutOfStock) {                                   // 🆕
+                    reply += `⚠️ Out of Stock\n🔔 We'll notify you when available.\n\n`;
                     await alertSystem.sendOutOfStockAlert(from, exactProduct.part, exactProduct.description);
-                } else if (exactProduct.stock < quantity) {
-                    reply += `⚠️ Only ${exactProduct.stock} available (requested ${quantity})\n\n`;
+                } else if (eff.availableQty < quantity) {                 // 🆕
+                    reply += `⚠️ Only ${eff.availableQty} available (requested ${quantity})\n\n`;
                 }
+
                 reply += `✅ *Confirm order?* Reply "Confirm Order"\n`;
                 reply += `📞 Call: ${CONFIG.businessPhone}`;
                 await sendWhatsAppMessage(from, reply);
