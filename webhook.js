@@ -2797,11 +2797,192 @@ async function resolveInvoiceItem(item, notFoundItems = [], outOfStockItems = []
     return { part, description: desc, qty: Number(item.qty || 0), mrp: actualMrp, source, status, statusColor };
 }
 
+// ============================================================
+// 🆕 INVOICE ROW RESOLVER (source-split, partial, GitHub)
+// ============================================================
+
+function getProductForInvoice(part) {
+    return new Promise((resolve) => {
+        if (!db || !db.db) return resolve(null);
+        db.db.get(
+            `SELECT part, description, mrp, billing_price, stock
+             FROM products
+             WHERE UPPER(TRIM(part)) = UPPER(TRIM(?)) LIMIT 1`,
+            [String(part || '').trim()],
+            (err, row) => resolve(row || null)
+        );
+    });
+}
+
+async function resolveInvoiceRows(item, notFoundItems = [], outOfStockItems = []) {
+    const part = String(item.part || '').trim();
+    const dbProd = await getProductForInvoice(part);
+    const actualMrp = Number(dbProd?.mrp ?? item.mrp ?? 0);
+    const desc = item.description || dbProd?.description || 'N/A';
+
+    const requestedQty = Number(item.qty || 0);
+    const stockInfo = await resolvePartStockAndSource(part, item.source, item.stock ?? dbProd?.stock);
+
+    const norm = part.toUpperCase().replace(/\s+/g, '');
+    const inOutList = (outOfStockItems || []).some(
+        p => String(p).trim().toUpperCase().replace(/\s+/g, '') === norm
+    );
+    const inNotFoundList = (notFoundItems || []).some(
+        p => String(p).trim().toUpperCase().replace(/\s+/g, '') === norm
+    );
+
+    const isGithubStock = stockInfo.stockOrigin === 'GITHUB';
+    const matchedFlag = item.requestedPart && item.requestedPart.toUpperCase().replace(/\s+/g, '') !== norm;
+
+    const base = {
+        part, description: desc, requestedQty, mrp: actualMrp,
+        stockOrigin: stockInfo.stockOrigin, isGithubStock,
+        distributorSummary: stockInfo.distributorSummary
+    };
+
+    // ---------- GitHub / own stock only ----------
+    if (isGithubStock) {
+        const ownQty = Number(stockInfo.availableQty || 0);
+        let customerStatus = 'Out of Stock', customerStatusColor = 'FFFF0000';
+        let adminStatus = ownQty > 0 ? 'In Stock (GitHub)' : 'Out of Stock';
+        let adminStatusColor = ownQty > 0 ? 'FF00B050' : 'FFFF0000';
+
+        if (inNotFoundList) {
+            customerStatus = 'Not Found'; customerStatusColor = 'FFFFA500';
+            adminStatus = 'Not Found'; adminStatusColor = 'FFFFA500';
+        } else if (matchedFlag) {
+            customerStatus = 'Matched'; customerStatusColor = 'FF0072B0';
+            adminStatus = 'Matched'; adminStatusColor = 'FF0072B0';
+        }
+
+        return [{
+            ...base,
+            qty: requestedQty,
+            source: 'GITHUB',
+            sourceLabel: '—',
+            sourceName: 'GITHUB / OWN STOCK',
+            availableQty: ownQty,
+            isPartial: false,
+            customerStatus, customerStatusColor,
+            adminStatus, adminStatusColor,
+            status: customerStatus, statusColor: customerStatusColor
+        }];
+    }
+
+    // ---------- Distributor stock ----------
+    const rows = stockInfo.rows || [];
+    const localRows = rows.filter(r => String(r.location).toUpperCase() !== 'OUTSTATION');
+    const outRows = rows.filter(r => String(r.location).toUpperCase() === 'OUTSTATION');
+
+    const localQty = localRows.reduce((s, r) => s + Number(r.quantity || 0), 0);
+    const outQty = outRows.reduce((s, r) => s + Number(r.quantity || 0), 0);
+    const totalAvail = localQty + outQty;
+
+    const localSummary = localRows.map(r => `${r.distributor_name} (${r.quantity})`).join(', ');
+    const outSummary = outRows.map(r => `${r.distributor_name} (${r.quantity})`).join(', ');
+
+    if (inNotFoundList && totalAvail <= 0) {
+        return [{
+            ...base,
+            qty: requestedQty,
+            source: 'LOCAL', sourceLabel: '—', sourceName: '',
+            availableQty: 0, isPartial: false,
+            customerStatus: 'Not Found', customerStatusColor: 'FFFFA500',
+            adminStatus: 'Not Found', adminStatusColor: 'FFFFA500',
+            status: 'Not Found', statusColor: 'FFFFA500'
+        }];
+    }
+
+    if (totalAvail <= 0 || inOutList) {
+        const prefIsOut = String(item.source || '').toUpperCase().includes('OUT');
+        const src = (prefIsOut && outRows.length > 0)
+            ? 'OUTSTATION'
+            : (localRows.length > 0 ? 'LOCAL' : (outRows.length > 0 ? 'OUTSTATION' : 'LOCAL'));
+        const summary = src === 'OUTSTATION' ? outSummary : localSummary;
+
+        return [{
+            ...base,
+            qty: requestedQty,
+            source: src, sourceLabel: src, sourceName: summary,
+            availableQty: 0, isPartial: false,
+            customerStatus: 'Out of Stock', customerStatusColor: 'FFFF0000',
+            adminStatus: 'Out of Stock', adminStatusColor: 'FFFF0000',
+            status: 'Out of Stock', statusColor: 'FFFF0000'
+        }];
+    }
+
+    // Source-wise allocation
+    const prefIsOut = String(item.source || '').toUpperCase().includes('OUT');
+    const order = (prefIsOut && outQty > 0) ? ['OUTSTATION', 'LOCAL'] : ['LOCAL', 'OUTSTATION'];
+    const qtyBySource = { LOCAL: localQty, OUTSTATION: outQty };
+    const summaryBySource = { LOCAL: localSummary, OUTSTATION: outSummary };
+
+    let remaining = requestedQty;
+    const allocations = [];
+
+    for (const src of order) {
+        if (remaining <= 0) break;
+        const avail = qtyBySource[src] || 0;
+        if (avail <= 0) continue;
+        const take = Math.min(remaining, avail);
+        allocations.push({ source: src, qty: take, avail });
+        remaining -= take;
+    }
+
+    const isPartial = remaining > 0;
+
+    return allocations.map(a => {
+        let customerStatus = 'In Stock', customerStatusColor = 'FF00B050';
+        let adminStatus = 'In Stock', adminStatusColor = 'FF00B050';
+
+        if (isPartial) {
+            customerStatus = 'Partial Stock'; customerStatusColor = 'FFFFA500';
+            adminStatus = `Partial (${a.avail} available)`; adminStatusColor = 'FFFFA500';
+        } else if (matchedFlag) {
+            customerStatus = 'Matched'; customerStatusColor = 'FF0072B0';
+            adminStatus = 'Matched'; adminStatusColor = 'FF0072B0';
+        }
+
+        return {
+            ...base,
+            qty: a.qty,
+            source: a.source,
+            sourceLabel: a.source,
+            sourceName: summaryBySource[a.source] || '',
+            availableQty: a.avail,
+            isPartial,
+            customerStatus, customerStatusColor,
+            adminStatus, adminStatusColor,
+            status: customerStatus, statusColor: customerStatusColor
+        };
+    });
+}
+
+// Backward-compatible wrapper (returns merged row if multiple)
+async function resolveInvoiceItem(item, notFoundItems = [], outOfStockItems = []) {
+    const rows = await resolveInvoiceRows(item, notFoundItems, outOfStockItems);
+    if (rows.length === 0) return null;
+    if (rows.length === 1) return rows[0];
+
+    const totalQty = rows.reduce((s, r) => s + r.qty, 0);
+    const first = rows[0];
+    return {
+        ...first,
+        qty: totalQty,
+        isPartial: rows.some(r => r.isPartial),
+        availableQty: rows.reduce((s, r) => s + r.availableQty, 0),
+        distributorSummary: rows.map(r => r.sourceName).filter(Boolean).join(' | ')
+    };
+}
+
+// ============================================================
+// 📊 EXCEL GENERATOR
+// ============================================================
+
 async function generateExcelSummary(orderId, items, total, arg4, arg5, arg6, arg7, arg8) {
     try {
         if (!ExcelJS) return null;
 
-        // Flexible args
         let customerName = 'Guest Customer';
         let customerPhone = '';
         let notFoundItems = [];
@@ -2825,57 +3006,82 @@ async function generateExcelSummary(orderId, items, total, arg4, arg5, arg6, arg
             pricing = (arg7 && typeof arg7 === 'object') ? arg7 : {};
         }
 
-        // NO PREDECIDED FALLBACK
+        const isAdminCopy = pricing.isAdminCopy === true;
         const localDisc = Number(pricing.localDiscount);
         const outDisc = Number(pricing.outstationDiscount);
         if (!Number.isFinite(localDisc) || !Number.isFinite(outDisc)) {
             console.error('❌ Excel: dynamic discount missing');
             return null;
         }
-
         const advReq = Number.isFinite(Number(pricing.advanceRequired)) ? Number(pricing.advanceRequired) : 0;
         const finalPayable = Number.isFinite(Number(pricing.finalPayable)) ? Number(pricing.finalPayable) : 0;
 
+        const resolvedRows = [];
+        for (const item of items) {
+            const rows = await resolveInvoiceRows(item, notFoundItems, outOfStockItems);
+            for (const r of rows) resolvedRows.push(r);
+        }
+
+        const hasPartialCustomer = !isAdminCopy && resolvedRows.some(r => !r.isGithubStock && r.isPartial);
+
+        const headerCols = ['#', 'Part Number', 'Description', 'Qty', 'MRP (₹)', 'Price (₹)', 'Total (₹)', 'Status', 'Source'];
+        if (isAdminCopy) {
+            headerCols.push('Source Name', 'Avl Qty');
+        } else if (hasPartialCustomer) {
+            headerCols.push('Avl Qty');
+        }
+
+        const lastColLetter = String.fromCharCode(64 + headerCols.length);
+        const baseWidths = [6, 20, 35, 8, 12, 13, 15, 14, 14];
+        if (isAdminCopy) baseWidths.push(24, 12);
+        else if (hasPartialCustomer) baseWidths.push(12);
+
         const workbook = new ExcelJS.Workbook();
         workbook.creator = COMPANY_NAME;
+        workbook.created = new Date();
         const sheet = workbook.addWorksheet('Order Summary');
-
-        [6, 20, 35, 8, 12, 13, 15, 14, 14].forEach((w, i) => sheet.getColumn(i + 1).width = w);
+        baseWidths.forEach((w, i) => sheet.getColumn(i + 1).width = w);
 
         const logoBuf = await fetchImageBuffer(LOGO_URL);
         if (logoBuf) {
-            sheet.addImage(
-                workbook.addImage({ buffer: logoBuf, extension: 'jpeg' }),
-                { tl: { col: 0, row: 0 }, ext: { width: 110, height: 60 } }
-            );
+            const imageId = workbook.addImage({ buffer: logoBuf, extension: 'jpeg' });
+            sheet.addImage(imageId, { tl: { col: 0, row: 0 }, ext: { width: 110, height: 60 } });
         }
 
-        sheet.mergeCells('C1:I1');
+        sheet.mergeCells(`C1:${lastColLetter}1`);
         sheet.getCell('C1').value = COMPANY_NAME;
         sheet.getCell('C1').font = { bold: true, size: 18, color: { argb: 'FF0072B0' } };
-        sheet.getCell('C1').alignment = { horizontal: 'center' };
+        sheet.getCell('C1').alignment = { horizontal: 'center', vertical: 'middle' };
 
-        sheet.mergeCells('C2:I2');
+        sheet.mergeCells(`C2:${lastColLetter}2`);
         sheet.getCell('C2').value = COMPANY_ADDRESS;
+        sheet.getCell('C2').font = { size: 10 };
         sheet.getCell('C2').alignment = { horizontal: 'center' };
 
-        sheet.mergeCells('C3:I3');
+        sheet.mergeCells(`C3:${lastColLetter}3`);
         sheet.getCell('C3').value = `GSTIN: ${COMPANY_GSTIN} | Ph: ${COMPANY_PHONE} | Web: ${COMPANY_WEBSITE} | ${COMPANY_EMAIL}`;
+        sheet.getCell('C3').font = { size: 9, color: { argb: 'FF555555' } };
         sheet.getCell('C3').alignment = { horizontal: 'center' };
 
-        sheet.mergeCells('A5:I5');
-        sheet.getCell('A5').value = `Order ID: ${orderId} | Date: ${new Date().toLocaleDateString('en-GB')}`;
-        sheet.getCell('A5').font = { bold: true };
+        sheet.getRow(1).height = 28;
+        sheet.getRow(2).height = 18;
+        sheet.getRow(3).height = 18;
 
-        sheet.mergeCells('A6:I6');
-        sheet.getCell('A6').value = `Customer: ${customerName} (${customerPhone})`;
-        sheet.getCell('A6').font = { bold: true };
+        sheet.mergeCells(`A5:${lastColLetter}5`);
+        sheet.getCell('A5').value = `Order ID: ${orderId || 'N/A'} | Date: ${new Date().toLocaleDateString('en-GB')}`;
+        sheet.getCell('A5').font = { bold: true, size: 11 };
 
-        const headerRow = sheet.addRow(['#', 'Part Number', 'Description', 'Qty', 'MRP (₹)', 'Price (₹)', 'Total (₹)', 'Status', 'Source']);
-        headerRow.eachCell(cell => {
-            cell.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+        sheet.mergeCells(`A6:${lastColLetter}6`);
+        sheet.getCell('A6').value = `Customer: ${customerName} (${customerPhone || 'N/A'})`;
+        sheet.getCell('A6').font = { bold: true, size: 11 };
+
+        const headerRow = sheet.addRow(headerCols);
+        headerRow.height = 26;
+        headerRow.eachCell((cell) => {
+            cell.font = { bold: true, size: 11, color: { argb: 'FFFFFFFF' } };
             cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0072B0' } };
             cell.alignment = { horizontal: 'center', vertical: 'middle' };
+            cell.border = { top: { style: 'thin' }, left: { style: 'thin' }, bottom: { style: 'thin' }, right: { style: 'thin' } };
         });
 
         let rowIndex = 0;
@@ -2883,19 +3089,19 @@ async function generateExcelSummary(orderId, items, total, arg4, arg5, arg6, arg
         const computedOut = [];
         const computedNotFound = [];
 
-        for (const item of items) {
-            const r = await resolveInvoiceItem(item, notFoundItems, outOfStockItems);
+        for (const r of resolvedRows) {
             const actualMrp = r.mrp;
             const qty = r.qty;
             const itemMrpTotal = actualMrp * qty;
 
+            // ✅ Both copies: MRP × (1 − discount%) × 1.18
             let unitPrice = 0;
             if (r.source === 'OUTSTATION' || r.source === 'OUT') {
-                unitPrice = actualMrp * (1 - outDisc / 100);
+                unitPrice = actualMrp * (1 - outDisc / 100) * 1.18;
                 outMrp += itemMrpTotal;
                 outPrice += unitPrice * qty;
             } else {
-                unitPrice = actualMrp * (1 - localDisc / 100);
+                unitPrice = actualMrp * (1 - localDisc / 100) * 1.18;
                 localMrp += itemMrpTotal;
                 localPrice += unitPrice * qty;
             }
@@ -2904,55 +3110,110 @@ async function generateExcelSummary(orderId, items, total, arg4, arg5, arg6, arg
             totalMrp += itemMrpTotal;
             grandTotal += itemTotal;
 
-            if (r.status === 'Out of Stock') computedOut.push(r.part);
-            if (r.status === 'Not Found') computedNotFound.push(r.part);
+            const displayStatus = isAdminCopy ? r.adminStatus : r.customerStatus;
+            const displayStatusColor = isAdminCopy ? r.adminStatusColor : r.customerStatusColor;
+            const displaySource = isAdminCopy
+                ? (r.isGithubStock ? 'GITHUB' : r.source)
+                : (r.isGithubStock ? '—' : r.source);
 
-            const row = sheet.addRow([
-                ++rowIndex, r.part, r.description, qty,
-                actualMrp.toFixed(2), unitPrice.toFixed(2), itemTotal.toFixed(2),
-                r.status, r.source
-            ]);
+            if (isAdminCopy) {
+                if (displayStatus.startsWith('Out of Stock')) computedOut.push(r.part);
+                if (displayStatus === 'Not Found') computedNotFound.push(r.part);
+            } else {
+                if (displayStatus === 'Out of Stock') computedOut.push(r.part);
+                if (displayStatus === 'Not Found') computedNotFound.push(r.part);
+            }
 
+            const rowValues = [
+                ++rowIndex,
+                r.part,
+                r.description,
+                qty,
+                actualMrp.toFixed(2),
+                unitPrice.toFixed(2),
+                itemTotal.toFixed(2),
+                displayStatus,
+                displaySource
+            ];
+
+            if (isAdminCopy) {
+                rowValues.push(r.sourceName || '-', Number(r.availableQty || 0));
+            } else if (hasPartialCustomer) {
+                const showAvl = r.isPartial && !r.isGithubStock;
+                rowValues.push(showAvl ? Number(r.availableQty || 0) : '-');
+            }
+
+            const row = sheet.addRow(rowValues);
+            row.height = 24;
             row.eachCell((cell, col) => {
+                cell.alignment = { horizontal: col === 3 ? 'left' : 'center', vertical: 'middle' };
                 cell.border = { top: { style: 'thin' }, left: { style: 'thin' }, bottom: { style: 'thin' }, right: { style: 'thin' } };
                 if ([5, 6, 7].includes(col)) cell.numFmt = '#,##0.00';
-                if (col === 8) cell.font = { bold: true, color: { argb: r.statusColor } };
+                if (col === 8) cell.font = { bold: true, color: { argb: displayStatusColor } };
             });
+
+            // 🟡 Admin: yellow for GitHub rows
+            if (isAdminCopy && r.isGithubStock) {
+                row.eachCell((cell) => {
+                    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFF2CC' } };
+                });
+            }
         }
 
         sheet.addRow([]);
-        const f1 = sheet.addRow(['', '', 'TOTAL MRP', '', totalMrp.toFixed(2), 'GRAND TOTAL:', grandTotal.toFixed(2), 'ADV REQ', advReq]);
-        const f2 = sheet.addRow(['', '', 'LOCAL', '', localMrp.toFixed(2), `${localDisc}%`, localPrice.toFixed(2), '', '']);
-        const f3 = sheet.addRow(['', '', 'OUT', '', outMrp.toFixed(2), `${outDisc}%`, outPrice.toFixed(2), '', '']);
-        const f4 = sheet.addRow(['', '', '', '', '', '', finalPayable.toFixed(2), '', '']);
+
+        const f1Vals = ['', '', 'TOTAL MRP', '', totalMrp.toFixed(2), 'GRAND TOTAL:', grandTotal.toFixed(2), 'ADV REQ', advReq];
+        const f2Vals = ['', '', 'LOCAL', '', localMrp.toFixed(2), `${localDisc}%`, localPrice.toFixed(2), '', ''];
+        const f3Vals = ['', '', 'OUT', '', outMrp.toFixed(2), `${outDisc}%`, outPrice.toFixed(2), '', ''];
+        const f4Vals = ['', '', '', '', '', '', finalPayable.toFixed(2), '', ''];
+
+        while (f1Vals.length < headerCols.length) f1Vals.push('');
+        while (f2Vals.length < headerCols.length) f2Vals.push('');
+        while (f3Vals.length < headerCols.length) f3Vals.push('');
+        while (f4Vals.length < headerCols.length) f4Vals.push('');
+
+        const f1 = sheet.addRow(f1Vals);
+        const f2 = sheet.addRow(f2Vals);
+        const f3 = sheet.addRow(f3Vals);
+        const f4 = sheet.addRow(f4Vals);
 
         [f1, f2, f3, f4].forEach(r => {
+            r.height = 22;
             r.eachCell((cell, col) => {
-                if (col >= 3 && col <= 9) cell.border = { top: { style: 'thin' }, left: { style: 'thin' }, bottom: { style: 'thin' }, right: { style: 'thin' } };
+                if (col >= 3 && col <= headerCols.length) {
+                    cell.border = { top: { style: 'thin' }, left: { style: 'thin' }, bottom: { style: 'thin' }, right: { style: 'thin' } };
+                }
                 if ([3, 5, 6, 7, 8].includes(col)) cell.alignment = { horizontal: 'right', vertical: 'middle' };
                 if (col === 7 || col === 8) cell.font = { bold: true, color: { argb: 'FF0072B0' } };
             });
         });
 
-        if (computedOut.length > 0) {
-            const wRow = sheet.addRow(['⚠️ OUT OF STOCK:', computedOut.join(', ')]);
-            sheet.mergeCells(`A${wRow.number}:I${wRow.number}`);
+        const uniqOut = [...new Set(computedOut)];
+        const uniqNotFound = [...new Set(computedNotFound)];
+
+        if (uniqOut.length > 0) {
+            sheet.addRow([]);
+            const wRow = sheet.addRow(['⚠️ OUT OF STOCK ITEMS:', uniqOut.join(', ')]);
+            sheet.mergeCells(`A${wRow.number}:${lastColLetter}${wRow.number}`);
+            wRow.getCell(1).font = { bold: true, color: { argb: 'FFFF0000' } };
         }
-        if (computedNotFound.length > 0) {
-            const nRow = sheet.addRow(['⚠️ NOT FOUND:', computedNotFound.join(', ')]);
-            sheet.mergeCells(`A${nRow.number}:I${nRow.number}`);
+        if (uniqNotFound.length > 0) {
+            sheet.addRow([]);
+            const nRow = sheet.addRow(['⚠️ NOT FOUND ITEMS:', uniqNotFound.join(', ')]);
+            sheet.mergeCells(`A${nRow.number}:${lastColLetter}${nRow.number}`);
+            nRow.getCell(1).font = { bold: true, color: { argb: 'FFFFA500' } };
         }
 
         const qrBuf = await fetchImageBuffer(QR_URL);
         if (qrBuf) {
             const qrRow = f4.number + 2;
-            sheet.addImage(
-                workbook.addImage({ buffer: qrBuf, extension: 'jpeg' }),
-                { tl: { col: 6, row: qrRow }, ext: { width: 110, height: 110 } }
-            );
+            const qrId = workbook.addImage({ buffer: qrBuf, extension: 'jpeg' });
+            sheet.addImage(qrId, { tl: { col: 6, row: qrRow }, ext: { width: 110, height: 110 } });
             sheet.mergeCells(`A${qrRow + 4}:F${qrRow + 6}`);
-            sheet.getCell(`A${qrRow + 4}`).value =
-                `Scan QR to Pay\nPlease share payment screenshot.\nCall: ${COMPANY_PHONE} | ${COMPANY_WEBSITE}`;
+            const payText = sheet.getCell(`A${qrRow + 4}`);
+            payText.value = `Scan QR to Pay\nPlease share payment screenshot.\nCall: ${COMPANY_PHONE} | ${COMPANY_WEBSITE}`;
+            payText.font = { bold: true, size: 10, color: { argb: 'FF0072B0' } };
+            payText.alignment = { horizontal: 'right', vertical: 'middle' };
         }
 
         return await workbook.xlsx.writeBuffer();
@@ -2961,6 +3222,10 @@ async function generateExcelSummary(orderId, items, total, arg4, arg5, arg6, arg
         return null;
     }
 }
+
+// ============================================================
+// 📄 PDF GENERATOR
+// ============================================================
 
 async function generatePDFSummary(orderId, items, total, arg4, arg5, arg6, arg7, arg8) {
     try {
@@ -2989,19 +3254,34 @@ async function generatePDFSummary(orderId, items, total, arg4, arg5, arg6, arg7,
             pricing = (arg7 && typeof arg7 === 'object') ? arg7 : {};
         }
 
+        const isAdminCopy = pricing.isAdminCopy === true;
         const localDisc = Number(pricing.localDiscount);
         const outDisc = Number(pricing.outstationDiscount);
         if (!Number.isFinite(localDisc) || !Number.isFinite(outDisc)) {
             console.error('❌ PDF: dynamic discount missing');
             return null;
         }
-
         const advReq = Number.isFinite(Number(pricing.advanceRequired)) ? Number(pricing.advanceRequired) : 0;
         const finalPayable = Number.isFinite(Number(pricing.finalPayable)) ? Number(pricing.finalPayable) : 0;
 
-        const printer = new PdfPrinter({ Roboto: { normal: 'Helvetica', bold: 'Helvetica-Bold' } });
+        const resolvedRows = [];
+        for (const item of items) {
+            const rows = await resolveInvoiceRows(item, notFoundItems, outOfStockItems);
+            for (const r of rows) resolvedRows.push(r);
+        }
 
-        const tableBody = [[
+        const hasPartialCustomer = !isAdminCopy && resolvedRows.some(r => !r.isGithubStock && r.isPartial);
+
+        const printer = new PdfPrinter({
+            Roboto: {
+                normal: 'Helvetica',
+                bold: 'Helvetica-Bold',
+                italics: 'Helvetica-Oblique',
+                bolditalics: 'Helvetica-BoldOblique'
+            }
+        });
+
+        const headerCells = [
             { text: '#', style: 'tableHeader' },
             { text: 'Part Number', style: 'tableHeader' },
             { text: 'Description', style: 'tableHeader' },
@@ -3011,24 +3291,33 @@ async function generatePDFSummary(orderId, items, total, arg4, arg5, arg6, arg7,
             { text: 'Total (₹)', style: 'tableHeader' },
             { text: 'Status', style: 'tableHeader' },
             { text: 'Source', style: 'tableHeader' }
-        ]];
+        ];
+
+        if (isAdminCopy) {
+            headerCells.push({ text: 'Source Name', style: 'tableHeader' });
+            headerCells.push({ text: 'Avl Qty', style: 'tableHeader' });
+        } else if (hasPartialCustomer) {
+            headerCells.push({ text: 'Avl Qty', style: 'tableHeader' });
+        }
+
+        const tableBody = [headerCells];
 
         let rowIndex = 0;
         let totalMrp = 0, localMrp = 0, localPrice = 0, outMrp = 0, outPrice = 0, grandTotal = 0;
 
-        for (const item of items) {
-            const r = await resolveInvoiceItem(item, notFoundItems, outOfStockItems);
+        for (const r of resolvedRows) {
             const actualMrp = r.mrp;
             const qty = r.qty;
             const itemMrpTotal = actualMrp * qty;
 
+            // ✅ Same price formula for both copies
             let unitPrice = 0;
             if (r.source === 'OUTSTATION' || r.source === 'OUT') {
-                unitPrice = actualMrp * (1 - outDisc / 100);
+                unitPrice = actualMrp * (1 - outDisc / 100) * 1.18;
                 outMrp += itemMrpTotal;
                 outPrice += unitPrice * qty;
             } else {
-                unitPrice = actualMrp * (1 - localDisc / 100);
+                unitPrice = actualMrp * (1 - localDisc / 100) * 1.18;
                 localMrp += itemMrpTotal;
                 localPrice += unitPrice * qty;
             }
@@ -3037,22 +3326,44 @@ async function generatePDFSummary(orderId, items, total, arg4, arg5, arg6, arg7,
             totalMrp += itemMrpTotal;
             grandTotal += itemTotal;
 
-            const statusColor = r.status === 'Out of Stock' ? '#FF0000' :
-                                r.status === 'Not Found' ? '#FFA500' :
-                                r.status === 'Matched' ? '#0072B0' : '#008000';
+            const displayStatus = isAdminCopy ? r.adminStatus : r.customerStatus;
+            const displaySource = isAdminCopy
+                ? (r.isGithubStock ? 'GITHUB' : r.source)
+                : (r.isGithubStock ? '—' : r.source);
 
-            tableBody.push([
-                { text: (++rowIndex).toString(), alignment: 'center' },
-                { text: r.part, bold: true, alignment: 'center' },
-                { text: r.description },
-                { text: qty.toString(), alignment: 'center' },
-                { text: actualMrp.toFixed(2), alignment: 'right' },
-                { text: unitPrice.toFixed(2), alignment: 'right' },
-                { text: itemTotal.toFixed(2), alignment: 'right', bold: true },
-                { text: r.status, alignment: 'center', bold: true, color: statusColor },
-                { text: r.source, alignment: 'center' }
-            ]);
+            const statusColor =
+                displayStatus.startsWith('Out of Stock') ? '#FF0000' :
+                displayStatus.startsWith('Not Found') ? '#FFA500' :
+                displayStatus.startsWith('Partial') ? '#FFA500' :
+                displayStatus.startsWith('Matched') ? '#0072B0' : '#008000';
+
+            const rowFill = (isAdminCopy && r.isGithubStock) ? { fillColor: '#FFF2CC' } : {};
+
+            const rowCells = [
+                { text: (++rowIndex).toString(), alignment: 'center', ...rowFill },
+                { text: r.part, bold: true, alignment: 'center', ...rowFill },
+                { text: r.description, ...rowFill },
+                { text: qty.toString(), alignment: 'center', ...rowFill },
+                { text: actualMrp.toFixed(2), alignment: 'right', ...rowFill },
+                { text: unitPrice.toFixed(2), alignment: 'right', ...rowFill },
+                { text: itemTotal.toFixed(2), alignment: 'right', bold: true, ...rowFill },
+                { text: displayStatus, alignment: 'center', bold: true, color: statusColor, ...rowFill },
+                { text: displaySource, alignment: 'center', ...rowFill }
+            ];
+
+            if (isAdminCopy) {
+                rowCells.push({ text: r.sourceName || '-', alignment: 'center', ...rowFill });
+                rowCells.push({ text: String(r.availableQty || 0), alignment: 'center', ...rowFill });
+            } else if (hasPartialCustomer) {
+                const showAvl = r.isPartial && !r.isGithubStock;
+                rowCells.push({ text: showAvl ? String(r.availableQty || 0) : '-', alignment: 'center', ...rowFill });
+            }
+
+            tableBody.push(rowCells);
         }
+
+        const extraCols = isAdminCopy ? 2 : (hasPartialCustomer ? 1 : 0);
+        const emptyTail = Array.from({ length: extraCols }, () => ({ text: '' }));
 
         tableBody.push([
             { text: '', colSpan: 4, border: [false, false, false, false] }, {}, {}, {},
@@ -3060,7 +3371,8 @@ async function generatePDFSummary(orderId, items, total, arg4, arg5, arg6, arg7,
             { text: totalMrp.toFixed(2), alignment: 'right', bold: true },
             { text: 'GRAND TOTAL:', alignment: 'right', bold: true },
             { text: grandTotal.toFixed(2), alignment: 'right', bold: true, color: '#0072B0' },
-            { text: 'ADV REQ', alignment: 'center', bold: true }
+            { text: 'ADV REQ', alignment: 'center', bold: true },
+            ...emptyTail
         ]);
 
         tableBody.push([
@@ -3069,7 +3381,8 @@ async function generatePDFSummary(orderId, items, total, arg4, arg5, arg6, arg7,
             { text: localMrp.toFixed(2), alignment: 'right' },
             { text: `${localDisc}%`, alignment: 'right', bold: true },
             { text: localPrice.toFixed(2), alignment: 'right', bold: true, color: '#0072B0' },
-            { text: advReq.toString(), alignment: 'center', bold: true, color: '#0072B0' }
+            { text: advReq.toString(), alignment: 'center', bold: true, color: '#0072B0' },
+            ...emptyTail
         ]);
 
         tableBody.push([
@@ -3078,7 +3391,8 @@ async function generatePDFSummary(orderId, items, total, arg4, arg5, arg6, arg7,
             { text: outMrp.toFixed(2), alignment: 'right' },
             { text: `${outDisc}%`, alignment: 'right', bold: true },
             { text: outPrice.toFixed(2), alignment: 'right', bold: true, color: '#0072B0' },
-            { text: '', border: [true, true, true, false] }
+            { text: '', border: [true, true, true, false] },
+            ...emptyTail
         ]);
 
         tableBody.push([
@@ -3087,7 +3401,8 @@ async function generatePDFSummary(orderId, items, total, arg4, arg5, arg6, arg7,
             { text: '', border: [false, false, false, true] },
             { text: '', border: [false, false, true, true] },
             { text: finalPayable.toFixed(2), alignment: 'right', bold: true, color: '#0072B0', border: [true, false, true, true] },
-            { text: '', border: [true, false, true, true] }
+            { text: '', border: [true, false, true, true] },
+            ...emptyTail
         ]);
 
         const logoBuf = await fetchImageBuffer(LOGO_URL);
@@ -3099,22 +3414,31 @@ async function generatePDFSummary(orderId, items, total, arg4, arg5, arg6, arg7,
         if (logoB64) headerContent.push({ image: 'logo', width: 110, alignment: 'center', margin: [0, 0, 0, 5] });
         headerContent.push({ text: COMPANY_NAME, style: 'companyHeader', alignment: 'center' });
         headerContent.push({ text: COMPANY_ADDRESS, alignment: 'center', fontSize: 9, color: '#555555' });
-        headerContent.push({ text: `GSTIN: ${COMPANY_GSTIN} | Ph: ${COMPANY_PHONE} | ${COMPANY_EMAIL}`, alignment: 'center', fontSize: 9, color: '#555555' });
-        headerContent.push({ text: `Web: ${COMPANY_WEBSITE}`, alignment: 'center', fontSize: 9, color: '#555555', margin: [0, 0, 0, 10] });
-        headerContent.push({ text: `Order ID: ${orderId} | Date: ${new Date().toLocaleDateString('en-GB')} | Customer: ${customerName} (${customerPhone})`, alignment: 'center', bold: true, margin: [0, 0, 0, 10] });
+        headerContent.push({ text: `GSTIN: ${COMPANY_GSTIN} | Ph: ${COMPANY_PHONE} | ${COMPANY_EMAIL}`, alignment: 'center', fontSize: 9, color: '#555555', margin: [0, 0, 0, 2] });
+        headerContent.push({ text: `Web: ${COMPANY_WEBSITE}`, alignment: 'center', fontSize: 9, color: '#555555', margin: [0, 0, 0, 12] });
+        headerContent.push({
+            text: `Order ID: ${orderId} | Date: ${new Date().toLocaleDateString('en-GB')} | Customer: ${customerName} (${customerPhone})`,
+            alignment: 'center', bold: true, margin: [0, 0, 0, 12]
+        });
 
         const footerContent = [];
         if (qrB64) {
             footerContent.push({
                 columns: [
-                    { text: 'Scan QR Code to Pay\n(Please share payment screenshot)', alignment: 'left', bold: true, color: '#0072B0' },
+                    { text: 'Scan QR Code to Pay\n(Please share payment screenshot)', alignment: 'left', bold: true, color: '#0072B0', margin: [0, 10, 0, 0] },
                     { image: 'qr', width: 75, alignment: 'right' }
                 ],
                 margin: [0, 15, 0, 0]
             });
         }
 
-        const docDef = {
+        const widths = isAdminCopy
+            ? ['3%', '12%', '20%', '4%', '8%', '10%', '10%', '6%', '6%', '14%', '7%']
+            : (hasPartialCustomer
+                ? ['4%', '14%', '25%', '5%', '9%', '11%', '11%', '7%', '6%', '8%']
+                : ['4%', '15%', '28%', '5%', '10%', '12%', '12%', '7%', '7%']);
+
+        const docDefinition = {
             pageSize: 'A4',
             pageOrientation: 'landscape',
             pageMargins: [30, 30, 30, 30],
@@ -3123,7 +3447,7 @@ async function generatePDFSummary(orderId, items, total, arg4, arg5, arg6, arg7,
                 ...(qrB64 && { qr: qrB64 })
             },
             content: headerContent.concat([
-                { table: { headerRows: 1, widths: ['4%', '15%', '28%', '5%', '10%', '12%', '12%', '7%', '7%'], body: tableBody } },
+                { table: { headerRows: 1, widths, body: tableBody } },
                 ...footerContent
             ]),
             styles: {
@@ -3133,10 +3457,10 @@ async function generatePDFSummary(orderId, items, total, arg4, arg5, arg6, arg7,
             defaultStyle: { fontSize: 9 }
         };
 
-        const pdfDoc = printer.createPdfKitDocument(docDef);
+        const pdfDoc = printer.createPdfKitDocument(docDefinition);
         return new Promise((resolve, reject) => {
             const chunks = [];
-            pdfDoc.on('data', c => chunks.push(c));
+            pdfDoc.on('data', chunk => chunks.push(chunk));
             pdfDoc.on('end', () => resolve(Buffer.concat(chunks)));
             pdfDoc.on('error', reject);
             pdfDoc.end();
