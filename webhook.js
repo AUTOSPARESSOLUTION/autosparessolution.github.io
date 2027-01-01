@@ -10286,31 +10286,35 @@ Document: ${filename}`;
         
         const results = await Promise.all(searchPromises);
         
-        for (const { item, product } of results) {
-            if (product) {
-                const billingPrice = product.billing_price || product.list_price || 0;
-                const priceWithGST = billingPrice * 1.18;
-                
-                foundItems.push({
-                    part: product.part,
-                    requestedPart: item.part,
-                    description: product.description,
-                    qty: item.qty || 1,
-                    price: priceWithGST,
-                    list_price: product.list_price,
-                    mrp: product.mrp,
-                    billing_price: billingPrice,
-                    stock: product.stock,
-                    brand: product.brand,
-                    make: product.make,
-                    model: product.model
-                });
-                
-                total += priceWithGST * (item.qty || 1);
-                
-                if (product.stock === 0) {
-                    outOfStock.push(product.part);
-                    await alertSystem.sendOutOfStockAlert(from, product.part, product.description);
+                    for (const { item, product } of results) {
+                if (product) {
+                    const billingPrice = product.billing_price || product.list_price || 0;
+                    const priceWithGST = billingPrice * 1.18;
+
+                    // 🆕 Distributor-based availability
+                    const eff = await getEffectiveDistributorStock(product.part, product.stock);
+
+                    foundItems.push({
+                        part: product.part,
+                        requestedPart: item.part,
+                        description: product.description,
+                        qty: item.qty || 1,
+                        price: priceWithGST,
+                        list_price: product.list_price,
+                        mrp: product.mrp,
+                        billing_price: billingPrice,
+                        stock: eff.availableQty,
+                        source: eff.source,
+                        brand: product.brand,
+                        make: product.make,
+                        model: product.model
+                    });
+
+                    total += priceWithGST * (item.qty || 1);
+
+                    if (eff.isOutOfStock) {
+                        outOfStock.push(product.part);
+                        await alertSystem.sendOutOfStockAlert(from, product.part, product.description);
                     try {
                         await customerLog.trackOutOfStock(from, product.part, product.description, item.qty || 1);
                     } catch (trackError) {
