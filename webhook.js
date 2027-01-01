@@ -5269,7 +5269,7 @@ Extracted text:`;
 // 🔍 HELPER FUNCTIONS
 // ============================================================
 
-function formatProductForWhatsApp(product, index = 0) {
+function formatProductForWhatsApp(product, index = 0, isAdminView = false) {
     const listPrice = product.list_price || 0;
     const mrpPrice = product.mrp || 0;
     const billingPrice = product.billing_price || 0;
@@ -5282,10 +5282,13 @@ function formatProductForWhatsApp(product, index = 0) {
     if (product.model) reply += `🎯 Model: ${product.model}\n`;
     if (listPrice > 0) reply += `💰 LIST PRICE: ₹${listPrice.toFixed(2)}\n`;
     if (mrpPrice > 0) reply += `💰 MRP PRICE: ₹${mrpPrice.toFixed(2)}\n`;
-    if (billingPrice > 0) {
+
+    // 🔒 Billing / incl. GST only for Admin
+    if (isAdminView && billingPrice > 0) {
         reply += `💳 Billing Price: ₹${billingPrice.toFixed(2)}\n`;
         reply += `💳 Price incl. GST: ₹${priceWithGST.toFixed(2)}\n`;
     }
+
     reply += `📦 ${product.stock > 0 ? `✅ ${product.stock} pcs` : '❌ Out of Stock'}`;
     return reply;
 }
