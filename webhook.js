@@ -9764,38 +9764,47 @@ if (isAdmin(from) && (msgLower === 'all payments' || msgLower === 'payments summ
             }
         }
 
-        // 8️⃣ Exact part number only
+               // 8️⃣ Exact part number only
         const exactPartMatch = cleaned.match(/^[A-Z0-9]{5,20}$/);
         if (exactPartMatch) {
             const partNumber = exactPartMatch[0];
             console.log(`🔍 Exact part number detected: ${partNumber}`);
-            
+
             const exactProduct = await db.getProductExact(partNumber);
             if (exactProduct) {
-                // ✅ Get product image
                 let imageUrl = null;
                 try {
                     const productImageManager = require('./product-images');
                     imageUrl = await productImageManager.getProductImage(exactProduct.part);
-                } catch (err) {
-                    // Image not available, continue
-                }
-                
+                } catch (err) {}
+
+                // 🆕 Distributor-based availability
+                const eff = await getEffectiveDistributorStock(exactProduct.part, exactProduct.stock);
+
                 let reply = `🔍 *Exact Match Found*\n\n`;
-                
-                // ✅ Add image if available
+
                 if (imageUrl) {
                     reply += `📸 *Product Image:*\n${imageUrl}\n\n`;
                 }
-                
-                reply += formatProductForWhatsApp(exactProduct, 0);
+
+                // 🆕 Pass isAdmin flag
+                reply += formatProductForWhatsApp(exactProduct, 0, isAdmin(from));
+
+                // 🆕 Replace stock line with distributor-based availability
+                reply += `\n📦 ${eff.isOutOfStock ? '❌ Out of Stock' : `✅ ${eff.availableQty} pcs available`}`;
+
+                // 🆕 Admin-only extra info
+                if (isAdmin(from)) {
+                    reply += `\n📍 Source: *${eff.source}*`;
+                    if (eff.distributorSummary) reply += `\n🏢 ${eff.distributorSummary}`;
+                }
+
                 reply += `\n🛒 To order: "${exactProduct.part} 2"\n`;
                 reply += `📞 Call: ${CONFIG.businessPhone}`;
                 await sendWhatsAppMessage(from, reply);
                 return;
             }
         }
-
         // 9️⃣ Part number from text
         const partOnly = cleaned.match(/\b([A-Z0-9]{5,20})\b/);
         if (partOnly) {
