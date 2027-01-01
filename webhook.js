@@ -9887,9 +9887,9 @@ if (cleaned.length >= 2) {
     try {
         // Try enhanced search first
         if (enhancedSearch && typeof enhancedSearch.searchProducts === 'function') {
-            await enhancedSearch.searchProducts(cleaned, from);
-            return;
-        }
+    await enhancedSearch.searchProducts(cleaned, from, isAdmin(from));
+    return;
+}
         // Fallback to old search
         await searchProducts(cleaned, from);
         return;
