@@ -9805,38 +9805,43 @@ if (isAdmin(from) && (msgLower === 'all payments' || msgLower === 'payments summ
                 return;
             }
         }
-        // 9️⃣ Part number from text
+                // 9️⃣ Part number from text
         const partOnly = cleaned.match(/\b([A-Z0-9]{5,20})\b/);
         if (partOnly) {
             const partNumber = partOnly[1];
             console.log(`🔍 Part number only: ${partNumber}`);
-            
+
             const exactProduct = await db.getProductExact(partNumber);
             if (exactProduct) {
-                // ✅ Get product image
                 let imageUrl = null;
                 try {
                     const productImageManager = require('./product-images');
                     imageUrl = await productImageManager.getProductImage(exactProduct.part);
-                } catch (err) {
-                    // Image not available, continue
-                }
-                
+                } catch (err) {}
+
+                const eff = await getEffectiveDistributorStock(exactProduct.part, exactProduct.stock);
+
                 let reply = `🔍 *Product Found*\n\n`;
-                
-                // ✅ Add image if available
+
                 if (imageUrl) {
                     reply += `📸 *Product Image:*\n${imageUrl}\n\n`;
                 }
-                
-                reply += formatProductForWhatsApp(exactProduct, 0);
+
+                reply += formatProductForWhatsApp(exactProduct, 0, isAdmin(from));
+
+                reply += `\n📦 ${eff.isOutOfStock ? '❌ Out of Stock' : `✅ ${eff.availableQty} pcs available`}`;
+
+                if (isAdmin(from)) {
+                    reply += `\n📍 Source: *${eff.source}*`;
+                    if (eff.distributorSummary) reply += `\n🏢 ${eff.distributorSummary}`;
+                }
+
                 reply += `\n🛒 To order: "${exactProduct.part} 2"\n`;
                 reply += `📞 Call: ${CONFIG.businessPhone}`;
                 await sendWhatsAppMessage(from, reply);
                 return;
             }
         }
-
         // 🔟 Price Check
         if (msgLower.includes('price') || msgLower.includes('cost') || msgLower.includes('rate')) {
             const partNumber = extractPartNumber(cleaned);
