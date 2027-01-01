@@ -5300,7 +5300,7 @@ async function searchProducts(query, from) {
         if (results.length > 0) {
             let reply = `🔍 Found ${results.length} result(s) for "${query}"\n\n`;
             results.slice(0, 5).forEach((p, i) => {
-                reply += formatProductForWhatsApp(p, i);
+                reply += formatProductForWhatsApp(p, i, isAdmin(from))
                 reply += `\n`;
             });
             if (results.length > 5) {
