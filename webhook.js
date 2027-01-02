@@ -2976,6 +2976,277 @@ async function resolveInvoiceItem(item, notFoundItems = [], outOfStockItems = []
 }
 
 // ============================================================
+// 🆕 INVOICE HELPERS
+// ============================================================
+
+function getProductForInvoice(part) {
+    return new Promise((resolve) => {
+        if (!db || !db.db) return resolve(null);
+        db.db.get(
+            `SELECT part, description, mrp, billing_price, stock
+             FROM products
+             WHERE UPPER(TRIM(part)) = UPPER(TRIM(?)) LIMIT 1`,
+            [String(part || '').trim()],
+            (err, row) => resolve(row || null)
+        );
+    });
+}
+
+function isPlaceholderCustomerName(name) {
+    const n = String(name || '').trim().toLowerCase();
+    if (!n) return true;
+    if (n === 'guest customer' || n === 'guest') return true;
+    if (n === 'new guest') return true;
+    if (n.startsWith('customer-')) return true;
+    if (n.startsWith('guest customer')) return true;
+    return false;
+}
+
+async function resolveCustomerNameForInvoice(customerPhone, fallbackName = null) {
+    const raw = String(customerPhone || '').trim();
+    if (!raw) {
+        return (!fallbackName || isPlaceholderCustomerName(fallbackName))
+            ? 'Guest Customer'
+            : String(fallbackName).trim();
+    }
+
+    const digits = raw.replace(/\D/g, '');
+    let tenDigit = digits;
+    if (tenDigit.startsWith('91') && tenDigit.length > 10) tenDigit = tenDigit.substring(2);
+
+    const variants = new Set();
+    if (raw) variants.add(raw);
+    if (digits) variants.add(digits);
+    if (tenDigit) {
+        variants.add(tenDigit);
+        variants.add('91' + tenDigit);
+        variants.add('+91' + tenDigit);
+        variants.add('+91 ' + tenDigit);
+        variants.add('0' + tenDigit);
+    }
+
+    try {
+        for (const v of variants) {
+            const row = await new Promise((resolve) => {
+                db.db.get(
+                    `SELECT name FROM customers WHERE phone = ? LIMIT 1`,
+                    [v],
+                    (err, r) => resolve(r || null)
+                );
+            });
+            if (row && row.name && !isPlaceholderCustomerName(row.name)) {
+                return String(row.name).trim();
+            }
+        }
+
+        if (tenDigit && tenDigit.length >= 10) {
+            const row = await new Promise((resolve) => {
+                db.db.get(
+                    `SELECT name FROM customers WHERE phone LIKE ? LIMIT 1`,
+                    [`%${tenDigit}%`],
+                    (err, r) => resolve(r || null)
+                );
+            });
+            if (row && row.name && !isPlaceholderCustomerName(row.name)) {
+                return String(row.name).trim();
+            }
+        }
+
+        try {
+            const row2 = await new Promise((resolve) => {
+                db.db.get(
+                    `SELECT name FROM customer_master WHERE phone LIKE ? LIMIT 1`,
+                    [`%${tenDigit || digits}%`],
+                    (err, r) => resolve(r || null)
+                );
+            });
+            if (row2 && row2.name && !isPlaceholderCustomerName(row2.name)) {
+                return String(row2.name).trim();
+            }
+        } catch (_) {}
+
+    } catch (err) {
+        console.error('resolveCustomerNameForInvoice error:', err.message);
+    }
+
+    if (fallbackName && !isPlaceholderCustomerName(fallbackName)) {
+        return String(fallbackName).trim();
+    }
+    return 'Guest Customer';
+}
+
+// ============================================================
+// 🆕 INVOICE ROW RESOLVER (source-split, partial, GitHub)
+// ============================================================
+
+async function resolveInvoiceRows(item, notFoundItems = [], outOfStockItems = []) {
+    const part = String(item.part || '').trim();
+    const dbProd = await getProductForInvoice(part);
+    const actualMrp = Number(dbProd?.mrp ?? item.mrp ?? 0);
+    const desc = item.description || dbProd?.description || 'N/A';
+
+    const requestedQty = Number(item.qty || 0);
+    const stockInfo = await resolvePartStockAndSource(part, item.source, item.stock ?? dbProd?.stock);
+
+    const norm = part.toUpperCase().replace(/\s+/g, '');
+    const inOutList = (outOfStockItems || []).some(
+        p => String(p).trim().toUpperCase().replace(/\s+/g, '') === norm
+    );
+    const inNotFoundList = (notFoundItems || []).some(
+        p => String(p).trim().toUpperCase().replace(/\s+/g, '') === norm
+    );
+
+    const isGithubStock = stockInfo.stockOrigin === 'GITHUB';
+    const matchedFlag = item.requestedPart && item.requestedPart.toUpperCase().replace(/\s+/g, '') !== norm;
+
+    const base = {
+        part,
+        description: desc,
+        requestedQty,
+        mrp: actualMrp,
+        stockOrigin: stockInfo.stockOrigin,
+        isGithubStock,
+        distributorSummary: stockInfo.distributorSummary
+    };
+
+    // ---------- GitHub / own stock only ----------
+    if (isGithubStock) {
+        const ownQty = Number(stockInfo.availableQty || 0);
+        let customerStatus = 'Out of Stock', customerStatusColor = 'FFFF0000';
+        let adminStatus = ownQty > 0 ? 'In Stock (GitHub)' : 'Out of Stock';
+        let adminStatusColor = ownQty > 0 ? 'FF00B050' : 'FFFF0000';
+
+        if (inNotFoundList) {
+            customerStatus = 'Not Found'; customerStatusColor = 'FFFFA500';
+            adminStatus = 'Not Found'; adminStatusColor = 'FFFFA500';
+        } else if (matchedFlag) {
+            customerStatus = 'Matched'; customerStatusColor = 'FF0072B0';
+            adminStatus = 'Matched'; adminStatusColor = 'FF0072B0';
+        }
+
+        return [{
+            ...base,
+            qty: requestedQty,
+            source: 'GITHUB',
+            sourceLabel: '—',
+            sourceName: 'GITHUB / OWN STOCK',
+            availableQty: ownQty,
+            isPartial: false,
+            customerStatus, customerStatusColor,
+            adminStatus, adminStatusColor,
+            status: customerStatus, statusColor: customerStatusColor
+        }];
+    }
+
+    // ---------- Distributor stock ----------
+    const rows = stockInfo.rows || [];
+    const localRows = rows.filter(r => String(r.location).toUpperCase() !== 'OUTSTATION');
+    const outRows = rows.filter(r => String(r.location).toUpperCase() === 'OUTSTATION');
+
+    const localQty = localRows.reduce((s, r) => s + Number(r.quantity || 0), 0);
+    const outQty = outRows.reduce((s, r) => s + Number(r.quantity || 0), 0);
+    const totalAvail = localQty + outQty;
+
+    const localSummary = localRows.map(r => `${r.distributor_name} (${r.quantity})`).join(', ');
+    const outSummary = outRows.map(r => `${r.distributor_name} (${r.quantity})`).join(', ');
+
+    if (inNotFoundList && totalAvail <= 0) {
+        return [{
+            ...base,
+            qty: requestedQty,
+            source: 'LOCAL', sourceLabel: '—', sourceName: '',
+            availableQty: 0,
+            isPartial: false,
+            customerStatus: 'Not Found', customerStatusColor: 'FFFFA500',
+            adminStatus: 'Not Found', adminStatusColor: 'FFFFA500',
+            status: 'Not Found', statusColor: 'FFFFA500'
+        }];
+    }
+
+    if (totalAvail <= 0 || inOutList) {
+        const prefIsOut = String(item.source || '').toUpperCase().includes('OUT');
+        const src = (prefIsOut && outRows.length > 0)
+            ? 'OUTSTATION'
+            : (localRows.length > 0 ? 'LOCAL' : (outRows.length > 0 ? 'OUTSTATION' : 'LOCAL'));
+        const summary = src === 'OUTSTATION' ? outSummary : localSummary;
+
+        return [{
+            ...base,
+            qty: requestedQty,
+            source: src,
+            sourceLabel: src,
+            sourceName: summary,
+            availableQty: 0,
+            isPartial: false,
+            customerStatus: 'Out of Stock', customerStatusColor: 'FFFF0000',
+            adminStatus: 'Out of Stock', adminStatusColor: 'FFFF0000',
+            status: 'Out of Stock', statusColor: 'FFFF0000'
+        }];
+    }
+
+    // Source-wise allocation
+    const prefIsOut = String(item.source || '').toUpperCase().includes('OUT');
+    const order = (prefIsOut && outQty > 0) ? ['OUTSTATION', 'LOCAL'] : ['LOCAL', 'OUTSTATION'];
+    const qtyBySource = { LOCAL: localQty, OUTSTATION: outQty };
+    const summaryBySource = { LOCAL: localSummary, OUTSTATION: outSummary };
+
+    let remaining = requestedQty;
+    const allocations = [];
+
+    for (const src of order) {
+        if (remaining <= 0) break;
+        const avail = qtyBySource[src] || 0;
+        if (avail <= 0) continue;
+        const take = Math.min(remaining, avail);
+        allocations.push({ source: src, qty: take, avail });
+        remaining -= take;
+    }
+
+    const isPartial = remaining > 0;
+
+    return allocations.map(a => {
+        let customerStatus = 'In Stock', customerStatusColor = 'FF00B050';
+        let adminStatus = 'In Stock', adminStatusColor = 'FF00B050';
+
+        if (isPartial) {
+            customerStatus = 'Partial Stock'; customerStatusColor = 'FFFFA500';
+            adminStatus = `Partial (${a.avail} available)`; adminStatusColor = 'FFFFA500';
+        } else if (matchedFlag) {
+            customerStatus = 'Matched'; customerStatusColor = 'FF0072B0';
+            adminStatus = 'Matched'; adminStatusColor = 'FF0072B0';
+        }
+
+        return {
+            ...base,
+            qty: a.qty,
+            source: a.source,
+            sourceLabel: a.source,
+            sourceName: summaryBySource[a.source] || '',
+            availableQty: a.avail,
+            isPartial,
+            customerStatus, customerStatusColor,
+            adminStatus, adminStatusColor,
+            status: customerStatus, statusColor: customerStatusColor
+        };
+    });
+}
+
+async function resolveInvoiceItem(item, notFoundItems = [], outOfStockItems = []) {
+    const rows = await resolveInvoiceRows(item, notFoundItems, outOfStockItems);
+    if (rows.length === 0) return null;
+    if (rows.length === 1) return rows[0];
+    const totalQty = rows.reduce((s, r) => s + r.qty, 0);
+    const first = rows[0];
+    return {
+        ...first,
+        qty: totalQty,
+        isPartial: rows.some(r => r.isPartial),
+        availableQty: rows.reduce((s, r) => s + r.availableQty, 0),
+        distributorSummary: rows.map(r => r.sourceName).filter(Boolean).join(' | ')
+    };
+}
+
+// ============================================================
 // 📊 EXCEL GENERATOR
 // ============================================================
 
@@ -3005,6 +3276,9 @@ async function generateExcelSummary(orderId, items, total, arg4, arg5, arg6, arg
             outOfStockItems = Array.isArray(arg6) ? arg6 : [];
             pricing = (arg7 && typeof arg7 === 'object') ? arg7 : {};
         }
+
+        // 🆕 Always resolve actual customer name from DB at generation time
+        customerName = await resolveCustomerNameForInvoice(customerPhone, customerName);
 
         const isAdminCopy = pricing.isAdminCopy === true;
         const localDisc = Number(pricing.localDiscount);
@@ -3094,14 +3368,14 @@ async function generateExcelSummary(orderId, items, total, arg4, arg5, arg6, arg
             const qty = r.qty;
             const itemMrpTotal = actualMrp * qty;
 
-            // ✅ Both copies: MRP × (1 − discount%) × 1.18
+            // ✅ Price = MRP × (1 − discount%) — no GST added
             let unitPrice = 0;
             if (r.source === 'OUTSTATION' || r.source === 'OUT') {
-                unitPrice = actualMrp * (1 - outDisc / 100) * 1.18;
+                unitPrice = actualMrp * (1 - outDisc / 100);
                 outMrp += itemMrpTotal;
                 outPrice += unitPrice * qty;
             } else {
-                unitPrice = actualMrp * (1 - localDisc / 100) * 1.18;
+                unitPrice = actualMrp * (1 - localDisc / 100);
                 localMrp += itemMrpTotal;
                 localPrice += unitPrice * qty;
             }
@@ -3254,6 +3528,9 @@ async function generatePDFSummary(orderId, items, total, arg4, arg5, arg6, arg7,
             pricing = (arg7 && typeof arg7 === 'object') ? arg7 : {};
         }
 
+        // 🆕 Always resolve actual customer name from DB at generation time
+        customerName = await resolveCustomerNameForInvoice(customerPhone, customerName);
+
         const isAdminCopy = pricing.isAdminCopy === true;
         const localDisc = Number(pricing.localDiscount);
         const outDisc = Number(pricing.outstationDiscount);
@@ -3310,14 +3587,14 @@ async function generatePDFSummary(orderId, items, total, arg4, arg5, arg6, arg7,
             const qty = r.qty;
             const itemMrpTotal = actualMrp * qty;
 
-            // ✅ Same price formula for both copies
+            // ✅ Price = MRP × (1 − discount%) — no GST added
             let unitPrice = 0;
             if (r.source === 'OUTSTATION' || r.source === 'OUT') {
-                unitPrice = actualMrp * (1 - outDisc / 100) * 1.18;
+                unitPrice = actualMrp * (1 - outDisc / 100);
                 outMrp += itemMrpTotal;
                 outPrice += unitPrice * qty;
             } else {
-                unitPrice = actualMrp * (1 - localDisc / 100) * 1.18;
+                unitPrice = actualMrp * (1 - localDisc / 100);
                 localMrp += itemMrpTotal;
                 localPrice += unitPrice * qty;
             }
