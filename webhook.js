@@ -9994,35 +9994,59 @@ if (isAdmin(from) && (msgLower === 'all payments' || msgLower === 'payments summ
                 const orderId = `ORD-${Date.now().toString().slice(-6)}`;
 
                 // OPTION B: only when Admin explicitly set daily default
-                if (autoApprovePricing) {
-                    await sendWhatsAppMessage(from, `⏳ Order Confirmed! Auto-generating invoice...`);
+                                if (autoApprovePricing) {
+                    await sendWhatsAppMessage(from, `⏳ Order Confirmed! Auto-generating your invoice...`);
                     await db.saveOrder(orderId, from, refreshedItems, cart.total);
                     await db.clearCart(from);
 
-                    const excelBuffer = await generateExcelSummary(
+                    const customerPricing = { ...autoApprovePricing, isAdminCopy: false };
+                    const adminPricing = { ...autoApprovePricing, isAdminCopy: true };
+
+                    console.log('📊 Auto-approve generator:', {
+                        orderId,
+                        customerPricing,
+                        adminPricing
+                    });
+
+                    const excelCustomer = await generateExcelSummary(
                         orderId, refreshedItems, cart.total,
                         customerName, from,
                         refreshedNotFound, refreshedOutOfStock,
-                        autoApprovePricing
+                        customerPricing
                     );
-                    const pdfBuffer = await generatePDFSummary(
+                    const excelAdmin = await generateExcelSummary(
                         orderId, refreshedItems, cart.total,
                         customerName, from,
                         refreshedNotFound, refreshedOutOfStock,
-                        autoApprovePricing
+                        adminPricing
+                    );
+                    const pdfCustomer = await generatePDFSummary(
+                        orderId, refreshedItems, cart.total,
+                        customerName, from,
+                        refreshedNotFound, refreshedOutOfStock,
+                        customerPricing
+                    );
+                    const pdfAdmin = await generatePDFSummary(
+                        orderId, refreshedItems, cart.total,
+                        customerName, from,
+                        refreshedNotFound, refreshedOutOfStock,
+                        adminPricing
                     );
 
-                    if (excelBuffer) {
-                        await sendDocumentMessage(from, excelBuffer, `${orderId}_Summary.xlsx`, `📊 Order Summary`);
-                        await sendDocumentMessage(ADMIN_PHONE, excelBuffer, `${orderId}_Admin.xlsx`, `👑 Admin Copy`);
+                    if (excelCustomer) {
+                        await sendDocumentMessage(from, excelCustomer, `${orderId}_Summary.xlsx`, `📊 Order Summary`);
                     }
-                    if (pdfBuffer) {
-                        await sendDocumentMessage(from, pdfBuffer, `${orderId}_Summary.pdf`, `📄 Order Summary`);
-                        await sendDocumentMessage(ADMIN_PHONE, pdfBuffer, `${orderId}_Admin.pdf`, `👑 Admin Copy`);
+                    if (excelAdmin) {
+                        await sendDocumentMessage(ADMIN_PHONE, excelAdmin, `${orderId}_Admin.xlsx`, `👑 Admin Copy`);
+                    }
+                    if (pdfCustomer) {
+                        await sendDocumentMessage(from, pdfCustomer, `${orderId}_Summary.pdf`, `📄 Order Summary`);
+                    }
+                    if (pdfAdmin) {
+                        await sendDocumentMessage(ADMIN_PHONE, pdfAdmin, `${orderId}_Admin.pdf`, `👑 Admin Copy`);
                     }
                     return;
                 }
-
                 // OPTION A: Pause and ask Admin dynamically
                 const newOrderAction = {
                     type: 'DISCOUNT_APPROVAL',
