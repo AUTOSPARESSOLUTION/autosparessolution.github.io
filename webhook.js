@@ -6172,7 +6172,7 @@ async function handleWhatsAppMessage(message, from) {
                     }
                 }
 
-                const pricingRules = {
+                                const pricingRules = {
                     localDiscount: localDisc,
                     outstationDiscount: outDisc,
                     advanceRequired: action.advance ?? 0,
@@ -6184,29 +6184,52 @@ async function handleWhatsAppMessage(message, from) {
                     `LOCAL: ${localDisc}% | OUTSTATION: ${outDisc}%`
                 );
 
-                const excelBuffer = await generateExcelSummary(
+                const customerPricing = { ...pricingRules, isAdminCopy: false };
+                const adminPricing = { ...pricingRules, isAdminCopy: true };
+
+                console.log('📊 Admin approval generator:', {
+                    orderId: action.orderId,
+                    customerPricing,
+                    adminPricing
+                });
+
+                const excelCustomer = await generateExcelSummary(
                     action.orderId, action.items, action.total,
                     action.customerName, action.customerPhone,
                     action.notFoundItems || [], action.outOfStockItems || [],
-                    pricingRules
+                    customerPricing
                 );
-
-                const pdfBuffer = await generatePDFSummary(
+                const excelAdmin = await generateExcelSummary(
                     action.orderId, action.items, action.total,
                     action.customerName, action.customerPhone,
                     action.notFoundItems || [], action.outOfStockItems || [],
-                    pricingRules
+                    adminPricing
+                );
+                const pdfCustomer = await generatePDFSummary(
+                    action.orderId, action.items, action.total,
+                    action.customerName, action.customerPhone,
+                    action.notFoundItems || [], action.outOfStockItems || [],
+                    customerPricing
+                );
+                const pdfAdmin = await generatePDFSummary(
+                    action.orderId, action.items, action.total,
+                    action.customerName, action.customerPhone,
+                    action.notFoundItems || [], action.outOfStockItems || [],
+                    adminPricing
                 );
 
-                                if (excelBuffer) {
-                    await sendDocumentMessage(action.customerPhone, excelBuffer, `${action.orderId}_Summary.xlsx`, `📊 Order Summary`, { adminTriggered: true });
-                    await sendDocumentMessage(from, excelBuffer, `${action.orderId}_Admin.xlsx`, `👑 Admin Copy`, { adminTriggered: true });
+                if (excelCustomer) {
+                    await sendDocumentMessage(action.customerPhone, excelCustomer, `${action.orderId}_Summary.xlsx`, `📊 Order Summary`);
                 }
-                if (pdfBuffer) {
-                    await sendDocumentMessage(action.customerPhone, pdfBuffer, `${action.orderId}_Summary.pdf`, `📄 Order Summary`, { adminTriggered: true });
-                    await sendDocumentMessage(from, pdfBuffer, `${action.orderId}_Admin.pdf`, `👑 Admin Copy`, { adminTriggered: true });
+                if (excelAdmin) {
+                    await sendDocumentMessage(from, excelAdmin, `${action.orderId}_Admin.xlsx`, `👑 Admin Copy`);
                 }
-
+                if (pdfCustomer) {
+                    await sendDocumentMessage(action.customerPhone, pdfCustomer, `${action.orderId}_Summary.pdf`, `📄 Order Summary`);
+                }
+                if (pdfAdmin) {
+                    await sendDocumentMessage(from, pdfAdmin, `${action.orderId}_Admin.pdf`, `👑 Admin Copy`);
+                }
                 adminActiveAction = null;
                 pendingAdminActions.delete(adminKey);
 
