@@ -2834,10 +2834,20 @@ async function resolveInvoiceRows(item, notFoundItems = [], outOfStockItems = []
     const isGithubStock = stockInfo.stockOrigin === 'GITHUB';
     const matchedFlag = item.requestedPart && item.requestedPart.toUpperCase().replace(/\s+/g, '') !== norm;
 
+    // Full distributor breakdown across LOCAL + OUTSTATION (for Admin copy only)
+    const allDistributorSummary = stockInfo.distributorSummary || '';
+    const totalAccumulatedQty = Number(stockInfo.availableQty || 0);
+
     const base = {
-        part, description: desc, requestedQty, mrp: actualMrp,
-        stockOrigin: stockInfo.stockOrigin, isGithubStock,
-        distributorSummary: stockInfo.distributorSummary
+        part,
+        description: desc,
+        requestedQty,
+        mrp: actualMrp,
+        stockOrigin: stockInfo.stockOrigin,
+        isGithubStock,
+        distributorSummary: stockInfo.distributorSummary,
+        allDistributorSummary,
+        totalAccumulatedQty
     };
 
     // ---------- GitHub / own stock only ----------
@@ -2862,6 +2872,8 @@ async function resolveInvoiceRows(item, notFoundItems = [], outOfStockItems = []
             sourceLabel: '—',
             sourceName: 'GITHUB / OWN STOCK',
             availableQty: ownQty,
+            allDistributorSummary: 'GITHUB / OWN STOCK',
+            totalAccumulatedQty: ownQty,
             isPartial: false,
             customerStatus, customerStatusColor,
             adminStatus, adminStatusColor,
@@ -2881,12 +2893,29 @@ async function resolveInvoiceRows(item, notFoundItems = [], outOfStockItems = []
     const localSummary = localRows.map(r => `${r.distributor_name} (${r.quantity})`).join(', ');
     const outSummary = outRows.map(r => `${r.distributor_name} (${r.quantity})`).join(', ');
 
+    // Full breakdown string built explicitly from rows (LOCAL + OUTSTATION)
+    const fullBreakdownParts = [];
+    if (localRows.length > 0) {
+        fullBreakdownParts.push(
+            'LOCAL: ' + localRows.map(r => `${r.distributor_name} (${r.quantity})`).join(', ')
+        );
+    }
+    if (outRows.length > 0) {
+        fullBreakdownParts.push(
+            'OUTSTATION: ' + outRows.map(r => `${r.distributor_name} (${r.quantity})`).join(', ')
+        );
+    }
+    const fullBreakdown = fullBreakdownParts.join(' | ');
+
     if (inNotFoundList && totalAvail <= 0) {
         return [{
             ...base,
             qty: requestedQty,
             source: 'LOCAL', sourceLabel: '—', sourceName: '',
-            availableQty: 0, isPartial: false,
+            availableQty: 0,
+            allDistributorSummary: fullBreakdown || allDistributorSummary,
+            totalAccumulatedQty: totalAvail,
+            isPartial: false,
             customerStatus: 'Not Found', customerStatusColor: 'FFFFA500',
             adminStatus: 'Not Found', adminStatusColor: 'FFFFA500',
             status: 'Not Found', statusColor: 'FFFFA500'
@@ -2903,8 +2932,13 @@ async function resolveInvoiceRows(item, notFoundItems = [], outOfStockItems = []
         return [{
             ...base,
             qty: requestedQty,
-            source: src, sourceLabel: src, sourceName: summary,
-            availableQty: 0, isPartial: false,
+            source: src,
+            sourceLabel: src,
+            sourceName: summary,
+            availableQty: 0,
+            allDistributorSummary: fullBreakdown || allDistributorSummary,
+            totalAccumulatedQty: totalAvail,
+            isPartial: false,
             customerStatus: 'Out of Stock', customerStatusColor: 'FFFF0000',
             adminStatus: 'Out of Stock', adminStatusColor: 'FFFF0000',
             status: 'Out of Stock', statusColor: 'FFFF0000'
@@ -2948,8 +2982,10 @@ async function resolveInvoiceRows(item, notFoundItems = [], outOfStockItems = []
             qty: a.qty,
             source: a.source,
             sourceLabel: a.source,
-            sourceName: summaryBySource[a.source] || '',
-            availableQty: a.avail,
+            sourceName: summaryBySource[a.source] || '',   // per-source (used by old flows)
+            availableQty: a.avail,                        // per-source (used by customer partial Avl Qty)
+            allDistributorSummary: fullBreakdown || allDistributorSummary,
+            totalAccumulatedQty: totalAvail,              // full accumulated across LOCAL + OUTSTATION
             isPartial,
             customerStatus, customerStatusColor,
             adminStatus, adminStatusColor,
